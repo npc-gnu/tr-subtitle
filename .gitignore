@@ -1,0 +1,18 @@
+# Local environments and downloaded/build artifacts
+.venv/
+source/
+CrispASR/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*.gguf
+*.mkv
+*.mp4
+*.wav
+*.srt
+*.tr-subtitle-progress.json
+
+# Locally cloned legacy dependency; setup no longer needs this tree.
+llama.cpp/

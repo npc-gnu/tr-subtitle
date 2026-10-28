@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Create Turkish subtitles locally, then mux them into a Matroska file."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import warnings
+from pathlib import Path
+
+
+DEFAULT_TRANSLATION_MODEL = Path.home() / ".local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf"
+LANGUAGES = {
+    "ar": ("Arabic", "ara"), "de": ("German", "deu"), "en": ("English", "eng"),
+    "es": ("Spanish", "spa"), "fr": ("French", "fra"), "hi": ("Hindi", "hin"),
+    "it": ("Italian", "ita"), "ja": ("Japanese", "jpn"), "ko": ("Korean", "kor"),
+    "nl": ("Dutch", "nld"), "pl": ("Polish", "pol"), "pt": ("Portuguese", "por"),
+    "ru": ("Russian", "rus"), "tr": ("Turkish", "tur"), "uk": ("Ukrainian", "ukr"),
+    "zh": ("Chinese", "zho"),
+}
+
+
+def decode_audio_ffmpeg(audio, sampling_rate: int = 16000, split_stereo: bool = False):
+    """Decode audio with Termux FFmpeg and return faster-whisper samples."""
+    import numpy as np
+
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
+    input_data = None
+    if hasattr(audio, "read"):
+        command.extend(["-i", "pipe:0"])
+        input_data = audio.read()
+    else:
+        command.extend(["-i", str(audio)])
+    command.extend(["-f", "s16le", "-ac", "2" if split_stereo else "1", "-ar", str(sampling_rate), "pipe:1"])
+    result = subprocess.run(command, input=input_data, capture_output=True, check=True)
+    samples = np.frombuffer(result.stdout, dtype="<i2").astype(np.float32) / 32768.0
+    if split_stereo:
+        return samples[0::2], samples[1::2]
+    return samples
+
+
+def load_whisper_model(model_name: str):
+    """Load faster-whisper, using the system FFmpeg decoder on Termux."""
+    compute_type = "int8"
+    if sys.platform == "android":
+        # PyAV does not currently provide a usable Termux wheel. The app only
+        # needs faster-whisper's audio decoder, so replace that decoder with
+        # FFmpeg while leaving the model and inference code unchanged.
+        import types
+        import ctranslate2
+
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Unsupported platform \(android\).*",
+            category=UserWarning,
+            module=r"onnxruntime\.capi\.onnxruntime_validation",
+        )
+        sys.modules.setdefault("av", types.ModuleType("av"))
+        supported_types = ctranslate2.get_supported_compute_types("cpu")
+        compute_type = "int8" if "int8" in supported_types else "float32"
+        if compute_type == "float32":
+            print("Termux CPU int8 desteği sunmuyor; Whisper float32 kipinde çalışacak.", file=sys.stderr)
+
+    from faster_whisper import WhisperModel
+
+    if sys.platform == "android":
+        import faster_whisper.transcribe as transcribe_module
+
+        transcribe_module.decode_audio = decode_audio_ffmpeg
+
+    return WhisperModel(model_name, device="cpu", compute_type=compute_type)
+
+
+def srt_time(seconds: float) -> str:
+    millis = max(0, round(seconds * 1000))
+    hours, millis = divmod(millis, 3_600_000)
+    minutes, millis = divmod(millis, 60_000)
+    secs, millis = divmod(millis, 1000)
+    return f"{hours:02}:{minutes:02}:{secs:02},{millis:03}"
+
+
+def write_srt(path: Path, segments: list[dict[str, object]], texts: list[str] | None = None) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as out:
+        for i, segment in enumerate(segments):
+            text = texts[i] if texts is not None else str(segment["text"]).strip()
+            out.write(f"{i + 1}\n{srt_time(float(segment['start']))} --> {srt_time(float(segment['end']))}\n{text.strip()}\n\n")
+
+
+def translate(segments: list[dict[str, object]], model: Path, source_language: str,
+             save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
+             translated: list[str] | None = None) -> list[str]:
+    crispasr = shutil.which("crispasr")
+    if not crispasr:
+        raise RuntimeError("crispasr bulunamadı. ./setup-model.sh betiğini çalıştırın.")
+    if not model.is_file():
+        raise RuntimeError(f"OPUS çeviri modeli bulunamadı: {model}\n./setup-model.sh betiğini çalıştırın.")
+    if source_language.lower() not in {"english", "en"}:
+        raise RuntimeError("OPUS-MT modeli yalnızca İngilizceden Türkçeye çeviri yapar; kaynak dili --language en olarak belirtin.")
+
+    translated = list(translated or [])
+    for start in range(len(translated), len(segments), save_every):
+        end = min(start + save_every, len(segments))
+        for index in range(start, end):
+            source = str(segments[index]["text"]).strip()
+            command = [crispasr, "--backend", "marian", "--model", str(model), "--text", source,
+                       "-sl", "en", "-tl", "tr", "--translate-max-tokens", "128"]
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if result.returncode:
+                raise RuntimeError(f"OPUS çevirisi başarısız oldu ({index + 1}. parça): {result.stderr[-1500:]}")
+            candidates = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            if not candidates:
+                raise RuntimeError(f"OPUS boş çeviri döndürdü ({index + 1}. parça).")
+            translated.append(candidates[-1])
+        checkpoint_data["translated"] = translated
+        atomic_write_json(checkpoint, checkpoint_data)
+        print(f"Çeviri kaydedildi: {len(translated)}/{len(segments)}", file=sys.stderr)
+    return translated
+
+
+def atomic_write_json(path: Path, value: dict[str, object]) -> None:
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="tr-subtitle", description="Yerel Whisper ve OPUS-MT ile Türkçe altyazı oluşturup MKV'ye ekler.")
+    parser.add_argument("input", type=Path, help="Giriş video veya ses dosyası")
+    parser.add_argument("-c", "--copy", action="store_true", help="Kaynağı koru; <ad>_tr.mkv dosyası oluştur")
+    parser.add_argument("--output", type=Path, help="Çıktı MKV yolu (varsayılan: --copy ile <ad>_tr.mkv)")
+    default_whisper_model = "base" if sys.platform == "android" else "small"
+    parser.add_argument("--whisper-model", choices=("tiny", "base", "small"), default=default_whisper_model, help=f"faster-whisper modeli (varsayılan: {default_whisper_model}; large kullanılmaz)")
+    parser.add_argument("--language", help="Kaynak dili (örn. en); varsayılan otomatik algılama")
+    parser.add_argument("--translation-model", type=Path, default=DEFAULT_TRANSLATION_MODEL, help=f"İngilizce-Türkçe OPUS GGUF modeli (varsayılan: {DEFAULT_TRANSLATION_MODEL})")
+    parser.add_argument("-s", "--save", type=int, default=3, metavar="PARÇA",
+                        help="Çeviri ilerlemesini her N altyazıda diske kaydet; yeniden çalıştırınca buradan sürdür (varsayılan: 3)")
+    args = parser.parse_args()
+
+    source = args.input.expanduser().resolve()
+    if not source.is_file():
+        parser.error(f"Giriş dosyası bulunamadı: {source}")
+    if args.save < 1:
+        parser.error("--save en az 1 olmalı")
+    output = args.output.expanduser().resolve() if args.output else (source.with_name(source.stem + "_tr.mkv") if args.copy else source)
+    if args.copy and output == source:
+        parser.error("--copy ile çıktı kaynak dosyanın üstüne yazamaz")
+    if output.exists() and output != source and not args.copy:
+        parser.error(f"Çıktı yolu mevcut: {output}")
+    if not shutil.which("ffmpeg"):
+        parser.error("ffmpeg bulunamadı")
+
+    checkpoint = output.with_name(output.name + ".tr-subtitle-progress.json")
+    stat = source.stat()
+    model_path = args.translation_model.expanduser().resolve()
+    model_stat = model_path.stat() if model_path.is_file() else None
+    identity = {"source": str(source), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+                "whisper_model": args.whisper_model, "language": args.language,
+                "translation_model": str(model_path), "model_size": model_stat.st_size if model_stat else None,
+                "model_mtime_ns": model_stat.st_mtime_ns if model_stat else None}
+    checkpoint_data: dict[str, object] = {}
+    translated: list[str] = []
+    segments: list[dict[str, object]] = []
+    if checkpoint.is_file():
+        try:
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            if all(saved.get(key) == value for key, value in identity.items()) and isinstance(saved.get("segments"), list):
+                segments = saved["segments"]
+                saved_translations = saved.get("translated", [])
+                if isinstance(saved_translations, list) and all(isinstance(item, str) for item in saved_translations):
+                    translated = saved_translations[:len(segments)]
+                checkpoint_data = saved
+                print(f"Kayıt bulundu; Whisper yeniden çalıştırılmadan {len(translated)}/{len(segments)} çeviriden sürdürülüyor.", file=sys.stderr)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    if not segments:
+        try:
+            whisper = load_whisper_model(args.whisper_model)
+        except ImportError:
+            if sys.platform == "android":
+                parser.error("Whisper bağımlılıkları eksik. README.md içindeki Termux kurulum adımlarını uygulayın.")
+            parser.error("faster-whisper kurulu değil. README.md içindeki kurulum adımlarını izleyin.")
+
+        print(f"Whisper {args.whisper_model}: ses çözümleniyor…", file=sys.stderr)
+        beam_size = 1 if sys.platform == "android" else 3
+        segments_iter, info = whisper.transcribe(str(source), language=args.language, vad_filter=True, beam_size=beam_size)
+        progress_done = threading.Event()
+        progress_shown = threading.Event()
+        processing_started = time.monotonic()
+
+        def show_whisper_progress() -> None:
+            while not progress_done.wait(15):
+                elapsed = int(time.monotonic() - processing_started)
+                print(f"Whisper çalışıyor: {len(segments)} parça işlendi; {elapsed} saniye geçti.", file=sys.stderr, flush=True)
+                progress_shown.set()
+
+        progress_thread = threading.Thread(target=show_whisper_progress, daemon=True)
+        progress_thread.start()
+        try:
+            for item in segments_iter:
+                segments.append({"start": item.start, "end": item.end, "text": item.text.strip()})
+        finally:
+            progress_done.set()
+            progress_thread.join()
+            if progress_shown.is_set():
+                print(file=sys.stderr)
+    if not segments:
+        raise RuntimeError("Whisper konuşma içeren bir altyazı parçası bulamadı.")
+    detected_language = args.language or (info.language if 'info' in locals() else str(checkpoint_data.get("detected_language", "en")))
+    language_code = detected_language.split("-")[0].lower()
+    language_name, language_iso = LANGUAGES.get(language_code, (language_code, language_code))
+    print(f"Algılanan dil: {language_name}; {len(segments)} parça.", file=sys.stderr)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tr-subtitle-") as workdir:
+        work = Path(workdir)
+        original_srt, turkish_srt = work / "original.srt", work / "turkish.srt"
+        write_srt(original_srt, segments)
+        checkpoint_data.update(identity)
+        checkpoint_data.update({"segments": segments, "detected_language": detected_language, "translated": translated})
+        atomic_write_json(checkpoint, checkpoint_data)
+        translated = translate(segments, model_path, language_name,
+                               args.save, checkpoint, checkpoint_data, translated)
+        write_srt(turkish_srt, segments, translated)
+
+        fd, temp_name = tempfile.mkstemp(prefix=".tr-subtitle-", suffix=".mkv", dir=output.parent)
+        os.close(fd)
+        temp_output = Path(temp_name)
+        try:
+            command = ["ffmpeg", "-hide_banner", "-y", "-i", str(source), "-i", str(original_srt), "-i", str(turkish_srt),
+                       "-map", "0:v?", "-map", "0:a?", "-map", "0:d?", "-map", "0:t?", "-map", "1:0", "-map", "2:0",
+                       "-c", "copy", "-c:s", "srt", "-metadata:s:s:0", f"language={language_iso}", "-metadata:s:s:0", "title=Original",
+                       "-metadata:s:s:1", "language=tur", "-metadata:s:s:1", "title=Türkçe", "-f", "matroska", str(temp_output)]
+            subprocess.run(command, check=True)
+            os.replace(temp_output, output)
+            checkpoint.unlink(missing_ok=True)
+        finally:
+            temp_output.unlink(missing_ok=True)
+    print(f"Tamamlandı: {output}", file=sys.stderr)
+    if not args.copy and output.suffix.lower() != ".mkv":
+        print("Not: kaynak dosya yolu korundu; içerik Matroska/MKV oldu, ancak dosya uzantısı değişmedi.", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\nİşlem kullanıcı tarafından iptal edildi.", file=sys.stderr)
+        raise SystemExit(130)
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"Hata: {exc}", file=sys.stderr)
+        raise SystemExit(1)
