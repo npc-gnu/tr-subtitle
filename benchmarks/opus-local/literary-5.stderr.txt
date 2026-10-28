@@ -1,0 +1,5 @@
+crispasr 0.8.47 (git 5f87a562, Release) [backends: cpu]
+marian: en→tr d=1024 enc=6L dec=6L heads=16 ffn=4096 vocab=57060
+m2m100: GPU backend enabled (CPU)
+marian: encoder done, T_enc=47
+marian: translated 46 tokens → 'Gün batımında, Mara kuzey kıyısına ulaştı. Deniz son yolu yutmuştu. Feneri küçük bir alev tuttu. Yağmur, körfez boyunca gümüş dikişler dikti. Uçurumların ötesinde, deniz feneri uyudu.'

@@ -1,0 +1,5 @@
+crispasr 0.8.47 (git 5f87a562, Release) [backends: cpu]
+marian: en→tr d=1024 enc=6L dec=6L heads=16 ffn=4096 vocab=57060
+m2m100: GPU backend enabled (CPU)
+marian: encoder done, T_enc=882
+marian: translated 113 tokens → 'Karanlıkta, Mara kuzey kıyısına ulaştı. Denize vurmuş bir duvar ördü. Duvara sarınmış bir duvar ördü. Duvara sarınmış bir deniz feneri değdi. Duvara sarınmış bir duvar değdi. Duvara sarınmış bir duvar değdi. Duvara sarınmış bir duvar değdi. Duvara sarınmış bir duvar değdi. Duvara sarınmış bir duvar ördü. Duvara sarınmış, pencereye değdi. Duvara sarınmış bir pencereye değdi.'
