@@ -147,11 +147,18 @@ install_dependencies() {
   else crispasr_install="${HOME}/.local/bin/crispasr"; fi
   if ! command -v crispasr >/dev/null 2>&1 && [[ ! -x "$crispasr_install" ]]; then
     if [[ ! -f "${crispasr_source}/CMakeLists.txt" ]]; then
-      git clone --depth 1 https://github.com/CrispStrobe/CrispASR.git "$crispasr_source"
+      # CrispASR depends on ggml as a Git submodule. Clone it recursively so
+      # CMake has the source tree it expects on a fresh desktop install.
+      git clone --depth 1 --recurse-submodules --shallow-submodules \
+        https://github.com/CrispStrobe/CrispASR.git "$crispasr_source"
     fi
+    # Also repair clones created by older versions of this manager, where the
+    # top-level repository exists but its submodules were never initialized.
+    git -C "$crispasr_source" submodule update --init --recursive --depth 1
     cmake -S "$crispasr_source" -B "$crispasr_source/build" -DCMAKE_BUILD_TYPE=Release \
-      -DCRISPASR_MEDIA_NDK=OFF -DGGML_OPENMP="$([[ "$is_termux" == true ]] && echo OFF || echo ON)" -DCRISPASR_BUILD_TESTS=OFF
-    cmake --build "$crispasr_source/build" --config Release -j2 --target crispasr
+      -DCRISPASR_MEDIA_NDK=OFF -DGGML_OPENMP="$([[ "$is_termux" == true ]] && echo OFF || echo ON)" \
+      -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=ON
+    cmake --build "$crispasr_source/build" --config Release -j"$(nproc 2>/dev/null || echo 2)" --target crispasr-cli
     mkdir -p "$(dirname -- "$crispasr_install")"
     install -m 755 "$crispasr_source/build/bin/crispasr" "$crispasr_install"
   fi
