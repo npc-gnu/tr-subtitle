@@ -2,15 +2,15 @@
 
 ## Project Structure
 
-`tr-subtitle` is the command-line application. `setup-model.sh` downloads the default GGUF translation model, `requirements.txt` lists the Python dependency, and `README.md` contains Turkish installation and usage instructions. Keep generated models, virtual environments, and media outputs outside version control.
+`tr-subtitle` is the command-line application. `manage-ts.sh` manages profile model downloads/removal, persistent defaults, and setup; `requirements.txt` lists the Python dependency, and `README.md` contains Turkish installation and usage instructions. Keep generated models, virtual environments, and media outputs outside version control.
 
 ## Setup and Running
 
-Use Python 3.10 or newer, FFmpeg, `llama-cli` from llama.cpp, and faster-whisper. Set up a virtual environment and install `requirements.txt`; build or install llama.cpp and put `llama-cli` on `PATH`; then run `./setup-model.sh` once to download the model. Example invocation: `./tr-subtitle input.mp4 --copy`. Processing is local after the model files are present.
+Use Python 3.10 or newer, FFmpeg/ffprobe, CMake, a C/C++ compiler, Git, CrispASR, and faster-whisper. Supported targets are Linux x86_64, Linux ARM64, and Termux/Android ARM64. Create and activate a Python virtual environment on desktop Linux, then run `./manage-ts.sh` to open its profile setup menu. `low`, `mid`, and `high` select Whisper `base`, `medium`, and `large-v3`; all profiles currently use the OPUS translator. The manager's high-profile setup only downloads large-v3; choosing high in the app runs it. Example invocation: `./tr-subtitle -i input.mp4 --copy --profiles mid`. Processing is local after the model files are present.
 
 ## Implementation Conventions
 
-Keep the CLI dependency-light and compatible with Ubuntu on ARM64. Use Python standard-library facilities where practical, descriptive `snake_case` names, and type hints for core functions. Preserve subtitle cue order and timestamps. Translation batches should remain small so each fresh llama.cpp process resets context. Write final media to a temporary MKV in the destination directory and replace the destination only after FFmpeg succeeds.
+Keep the CLI dependency-light and compatible with Linux x86_64/ARM64 and Termux ARM64. Use Python standard-library facilities where practical, descriptive `snake_case` names, and type hints for core functions. Preserve subtitle cue order and timestamps. Translation requests run one cue at a time. Write final media to a temporary MKV in the destination directory and replace the destination only after FFmpeg succeeds.
 
 ## Validation
 

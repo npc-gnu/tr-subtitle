@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +20,14 @@ from pathlib import Path
 
 
 DEFAULT_TRANSLATION_MODEL = Path.home() / ".local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf"
+PROFILE_CONFIG = Path.home() / ".config/tr-subtitle/config.json"
+PROFILES = {
+    "low": {"whisper": "base", "translation": "opus"},
+    "mid": {"whisper": "medium", "translation": "opus"},
+    # Reserved for a future larger translator; keep the current translator until one is selected.
+    "high": {"whisper": "large-v3", "translation": "opus"},
+}
+WHISPER_MODEL_LOAD_LOCK = threading.Lock()
 LANGUAGES = {
     "ar": ("Arabic", "ara"), "de": ("German", "deu"), "en": ("English", "eng"),
     "es": ("Spanish", "spa"), "fr": ("French", "fra"), "hi": ("Hindi", "hin"),
@@ -47,15 +58,16 @@ def decode_audio_ffmpeg(audio, sampling_rate: int = 16000, split_stereo: bool = 
 
 
 def load_whisper_model(model_name: str):
-    """Load faster-whisper, using the system FFmpeg decoder on Termux."""
-    compute_type = "int8"
+    """Load faster-whisper using a CPU format supported by CTranslate2."""
+    import ctranslate2
+
+    supported_types = ctranslate2.get_supported_compute_types("cpu")
+    compute_type = "int8" if "int8" in supported_types else "float32"
     if sys.platform == "android":
         # PyAV does not currently provide a usable Termux wheel. The app only
         # needs faster-whisper's audio decoder, so replace that decoder with
         # FFmpeg while leaving the model and inference code unchanged.
         import types
-        import ctranslate2
-
         warnings.filterwarnings(
             "ignore",
             message=r"Unsupported platform \(android\).*",
@@ -63,8 +75,6 @@ def load_whisper_model(model_name: str):
             module=r"onnxruntime\.capi\.onnxruntime_validation",
         )
         sys.modules.setdefault("av", types.ModuleType("av"))
-        supported_types = ctranslate2.get_supported_compute_types("cpu")
-        compute_type = "int8" if "int8" in supported_types else "float32"
         if compute_type == "float32":
             print("Termux CPU int8 desteği sunmuyor; Whisper float32 kipinde çalışacak.", file=sys.stderr)
 
@@ -75,7 +85,10 @@ def load_whisper_model(model_name: str):
 
         transcribe_module.decode_audio = decode_audio_ffmpeg
 
-    return WhisperModel(model_name, device="cpu", compute_type=compute_type)
+    # faster-whisper's model snapshot download uses tqdm's process-global lock;
+    # concurrent constructors can race while preparing the same cached model.
+    with WHISPER_MODEL_LOAD_LOCK:
+        return WhisperModel(model_name, device="cpu", compute_type=compute_type)
 
 
 def srt_time(seconds: float) -> str:
@@ -93,14 +106,97 @@ def write_srt(path: Path, segments: list[dict[str, object]], texts: list[str] | 
             out.write(f"{i + 1}\n{srt_time(float(segment['start']))} --> {srt_time(float(segment['end']))}\n{text.strip()}\n\n")
 
 
+def srt_seconds(value: str) -> float:
+    hours, minutes, seconds = value.replace(",", ".").split(":")
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def parse_srt(text: str) -> list[dict[str, object]]:
+    segments: list[dict[str, object]] = []
+    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n").strip()):
+        lines = block.splitlines()
+        timing_index = next((i for i, line in enumerate(lines) if "-->" in line), None)
+        if timing_index is None:
+            continue
+        start, end = (part.strip().split()[0] for part in lines[timing_index].split("-->"))
+        subtitle_text = "\n".join(lines[timing_index + 1:]).strip()
+        if subtitle_text:
+            segments.append({"start": srt_seconds(start), "end": srt_seconds(end), "text": subtitle_text})
+    return segments
+
+
+def subtitle_streams(video: Path) -> list[dict[str, object]]:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
+         "stream=index:stream_tags=language,title", "-of", "json", str(video)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if result.returncode:
+        raise RuntimeError(f"Altyazı izleri okunamadı: {result.stderr.strip()}")
+    return json.loads(result.stdout).get("streams", [])
+
+
+def is_english_subtitle(stream: dict[str, object]) -> bool:
+    tags = stream.get("tags", {})
+    values = [str(tags.get(key, "")) for key in ("language", "title")]
+    return any(re.search(r"(?i)(?<![a-z])(?:en|eng|english)(?![a-z])", value) for value in values)
+
+
+PROMPT_LOCK = threading.Lock()
+
+
+def choose_subtitle(streams: list[dict[str, object]], video: Path) -> dict[str, object] | None:
+    if not streams:
+        print("Videoda altyazı izi bulunamadı; Whisper kullanılacak.", file=sys.stderr)
+        return None
+    matches = [stream for stream in streams if is_english_subtitle(stream)]
+    choices = matches or streams
+    if len(matches) == 1:
+        chosen = matches[0]
+        print(f"İngilizce altyazı bulundu (iz {chosen.get('index')}).", file=sys.stderr)
+        return chosen
+    print(f"{video.name} — videodaki altyazı izleri:", file=sys.stderr)
+    for number, stream in enumerate(choices, 1):
+        tags = stream.get("tags", {})
+        language = tags.get("language", "bilinmiyor")
+        title = tags.get("title", "")
+        description = f"{language} — {title}" if title else str(language)
+        print(f"[{number}] {video.name} — {description}", file=sys.stderr)
+    with PROMPT_LOCK:
+        while True:
+            answer = input(f"{video.name}: İngilizce altyazı numarası (n: Whisper): ").strip().lower()
+            if answer.startswith("n") or answer in {"hayır", "h", ""}:
+                return None
+            if answer.isdigit() and 1 <= int(answer) <= len(choices):
+                return choices[int(answer) - 1]
+            print("Geçerli bir numara veya n girin.", file=sys.stderr)
+
+
+def extract_subtitles(path: Path, stream_index: int | None = None) -> list[dict[str, object]]:
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path)]
+    if stream_index is not None:
+        command.extend(["-map", f"0:{stream_index}"])
+    else:
+        command.extend(["-map", "0:0"])
+    command.extend(["-f", "srt", "pipe:1"])
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Altyazı okunamadı: {detail}")
+    segments = parse_srt(result.stdout.decode("utf-8-sig", errors="replace"))
+    if not segments:
+        raise RuntimeError("Seçilen dosyada okunabilir altyazı parçası bulunamadı.")
+    return segments
+
+
 def translate(segments: list[dict[str, object]], model: Path, source_language: str,
              save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
              translated: list[str] | None = None) -> list[str]:
-    crispasr = shutil.which("crispasr")
+    crispasr = find_crispasr()
     if not crispasr:
-        raise RuntimeError("crispasr bulunamadı. ./setup-model.sh betiğini çalıştırın.")
+        raise RuntimeError("crispasr bulunamadı. ./manage-ts.sh betiğini çalıştırın.")
     if not model.is_file():
-        raise RuntimeError(f"OPUS çeviri modeli bulunamadı: {model}\n./setup-model.sh betiğini çalıştırın.")
+        raise RuntimeError(f"OPUS çeviri modeli bulunamadı: {model}\n./manage-ts.sh betiğini çalıştırın.")
     if source_language.lower() not in {"english", "en"}:
         raise RuntimeError("OPUS-MT modeli yalnızca İngilizceden Türkçeye çeviri yapar; kaynak dili --language en olarak belirtin.")
 
@@ -124,50 +220,265 @@ def translate(segments: list[dict[str, object]], model: Path, source_language: s
     return translated
 
 
+def find_crispasr() -> str | None:
+    """Find CrispASR on PATH or in the install locations used by manage-ts.sh."""
+    on_path = shutil.which("crispasr")
+    if on_path:
+        return on_path
+    candidates = (
+        Path.home() / ".local/bin/crispasr",
+        Path.home() / ".local/share/tr-subtitle/CrispASR/build/bin/crispasr",
+    )
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def atomic_write_json(path: Path, value: dict[str, object]) -> None:
     temp = path.with_name(path.name + ".tmp")
     temp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
     os.replace(temp, path)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(prog="tr-subtitle", description="Yerel Whisper ve OPUS-MT ile Türkçe altyazı oluşturup MKV'ye ekler.")
-    parser.add_argument("input", type=Path, help="Giriş video veya ses dosyası")
-    parser.add_argument("-c", "--copy", action="store_true", help="Kaynağı koru; <ad>_tr.mkv dosyası oluştur")
-    parser.add_argument("--output", type=Path, help="Çıktı MKV yolu (varsayılan: --copy ile <ad>_tr.mkv)")
-    default_whisper_model = "base" if sys.platform == "android" else "small"
-    parser.add_argument("--whisper-model", choices=("tiny", "base", "small"), default=default_whisper_model, help=f"faster-whisper modeli (varsayılan: {default_whisper_model}; large kullanılmaz)")
-    parser.add_argument("--language", help="Kaynak dili (örn. en); varsayılan otomatik algılama")
-    parser.add_argument("--translation-model", type=Path, default=DEFAULT_TRANSLATION_MODEL, help=f"İngilizce-Türkçe OPUS GGUF modeli (varsayılan: {DEFAULT_TRANSLATION_MODEL})")
-    parser.add_argument("-s", "--save", type=int, default=3, metavar="PARÇA",
-                        help="Çeviri ilerlemesini her N altyazıda diske kaydet; yeniden çalıştırınca buradan sürdür (varsayılan: 3)")
-    args = parser.parse_args()
+def load_profile_config() -> dict[str, object]:
+    try:
+        value = json.loads(PROFILE_CONFIG.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
-    source = args.input.expanduser().resolve()
-    if not source.is_file():
-        parser.error(f"Giriş dosyası bulunamadı: {source}")
-    if args.save < 1:
-        parser.error("--save en az 1 olmalı")
-    output = args.output.expanduser().resolve() if args.output else (source.with_name(source.stem + "_tr.mkv") if args.copy else source)
-    if args.copy and output == source:
-        parser.error("--copy ile çıktı kaynak dosyanın üstüne yazamaz")
-    if output.exists() and output != source and not args.copy:
-        parser.error(f"Çıktı yolu mevcut: {output}")
-    if not shutil.which("ffmpeg"):
-        parser.error("ffmpeg bulunamadı")
 
+def save_profile_config(value: dict[str, object]) -> None:
+    atomic_write_json(PROFILE_CONFIG, value)
+
+
+def probe_mkv(path: Path) -> dict[str, object]:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if result.returncode:
+        raise RuntimeError(f"MKV okunamadı: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def manage_mkv_file(path: Path, ffmpeg_args: list[str]) -> None:
+    info = probe_mkv(path)
+    streams = info.get("streams", [])
+    subtitles = [stream for stream in streams if stream.get("codec_type") == "subtitle"]
+    print(f"\n{path.name}")
+    print(f"Süre: {float(info.get('format', {}).get('duration', 0)):.1f} sn")
+    for index, stream in enumerate(streams, 1):
+        tags = stream.get("tags", {})
+        language = tags.get("language", "und")
+        title = tags.get("title", "")
+        detail = f" — {language}" + (f" / {title}" if title else "")
+        print(f"[{index}] {stream.get('codec_type')} / {stream.get('codec_name')}{detail}")
+    print("[a] Altyazı parçasını dışarı aktar")
+    print("[d] Altyazı parçasını sil")
+    print("[r] Altyazı parçasını yeniden adlandır / dilini değiştir")
+    print("[i] Altyazı dosyası ekle")
+    print("[q] Geri dön")
+    choice = input("Seçim: ").strip().lower()
+    if choice == "q":
+        return
+    if choice == "i":
+        subtitle = Path(input("Eklenecek .srt/.ass/.vtt dosyası: ").strip()).expanduser().resolve()
+        if not subtitle.is_file():
+            raise RuntimeError(f"Altyazı dosyası bulunamadı: {subtitle}")
+        language = input("Dil kodu (örn. tur, en; boş = und): ").strip() or "und"
+        title = input("İz adı (boş geçilebilir): ").strip()
+        temporary = path.with_name(path.stem + ".subtitle-tmp.mkv")
+        command = ["ffmpeg", "-hide_banner", "-y", "-i", str(path), "-i", str(subtitle),
+                   "-map", "0", "-map", "1:0", "-c", "copy", *ffmpeg_args,
+                   f"-metadata:s:s:{len(subtitles)}", f"language={language}"]
+        if title:
+            command += [f"-metadata:s:s:{len(subtitles)}", f"title={title}"]
+        command += ["-f", "matroska", str(temporary)]
+        try:
+            subprocess.run(command, check=True)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        print("Altyazı eklendi.")
+        return
+    if choice not in {"a", "d", "r"} or not subtitles:
+        print("Geçerli bir seçim yapın; altyazı izi yoksa dosyaya ekleyebilirsiniz.")
+        return
+    selected_number = input("Yukarıdaki akış numarası: ").strip()
+    if not selected_number.isdigit() or not 1 <= int(selected_number) <= len(streams):
+        print("Geçersiz akış numarası.")
+        return
+    stream = streams[int(selected_number) - 1]
+    if stream.get("codec_type") != "subtitle":
+        print("Seçilen akış altyazı değil.")
+        return
+    global_index = int(stream["index"])
+    subtitle_position = subtitles.index(stream)
+    if choice == "a":
+        target = Path(input("Kaydedilecek altyazı yolu: ").strip()).expanduser()
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", f"0:{global_index}", "-c", "copy", str(target)], check=True)
+        return
+    temporary = path.with_name(path.stem + ".subtitle-tmp.mkv")
+    command = ["ffmpeg", "-hide_banner", "-y", "-i", str(path)]
+    for existing_stream in streams:
+        if choice == "d" and int(existing_stream["index"]) == global_index:
+            continue
+        command += ["-map", f"0:{existing_stream['index']}"]
+    command += ["-c", "copy", *ffmpeg_args]
+    if choice == "r":
+        title = input("Yeni iz adı (boş bırakma): ").strip()
+        language = input("Yeni dil kodu (boş bırakma): ").strip()
+        if title:
+            command += [f"-metadata:s:s:{subtitle_position}", f"title={title}"]
+        if language:
+            command += [f"-metadata:s:s:{subtitle_position}", f"language={language}"]
+    command += ["-f", "matroska", str(temporary)]
+    try:
+        subprocess.run(command, check=True)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print("Altyazı izi güncellendi.")
+
+
+def manage_mkv(ffmpeg_args: list[str]) -> int:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("MKV yönetimi için ffmpeg ve ffprobe gerekli.", file=sys.stderr)
+        return 1
+    while True:
+        print("\nMKV altyazı yöneticisi\n[1] Dosya aç\n[q] Çıkış")
+        choice = input("Seçim: ").strip().lower()
+        if choice == "q":
+            return 0
+        if choice != "1":
+            continue
+        path = Path(input("MKV yolu: ").strip()).expanduser().resolve()
+        if not path.is_file():
+            print("Dosya bulunamadı.")
+            continue
+        try:
+            manage_mkv_file(path, ffmpeg_args)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            print(f"Hata: {exc}", file=sys.stderr)
+
+
+def manage_mkv_action(args: argparse.Namespace) -> int:
+    path = args.mkv_file.expanduser().resolve()
+    if not path.is_file():
+        raise RuntimeError(f"MKV dosyası bulunamadı: {path}")
+    if args.mkv_action == "list":
+        info = probe_mkv(path)
+        for stream in info.get("streams", []):
+            if stream.get("codec_type") != "subtitle":
+                continue
+            tags = stream.get("tags", {})
+            print(f"stream={stream['index']} codec={stream.get('codec_name')} language={tags.get('language', 'und')} title={tags.get('title', '')}")
+        return 0
+    if args.mkv_action == "extract":
+        if args.mkv_stream is None or args.mkv_output is None:
+            raise RuntimeError("extract için --mkv-stream ve --mkv-output gereklidir")
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", f"0:{args.mkv_stream}", "-c", "copy", str(args.mkv_output)], check=True)
+        return 0
+    if args.mkv_action == "add":
+        if args.mkv_subtitle is None or not args.mkv_subtitle.is_file():
+            raise RuntimeError("add için mevcut --mkv-subtitle dosyası gereklidir")
+        info = probe_mkv(path)
+        subtitle_count = sum(stream.get("codec_type") == "subtitle" for stream in info.get("streams", []))
+        temporary = path.with_name(path.stem + ".subtitle-tmp.mkv")
+        command = ["ffmpeg", "-hide_banner", "-y", "-i", str(path), "-i", str(args.mkv_subtitle),
+                   "-map", "0", "-map", "1:0", "-c", "copy", *args.ffmpeg_args,
+                   f"-metadata:s:s:{subtitle_count}", f"language={args.mkv_language or 'und'}"]
+        if args.mkv_title:
+            command += [f"-metadata:s:s:{subtitle_count}", f"title={args.mkv_title}"]
+        command += ["-f", "matroska", str(temporary)]
+        try:
+            subprocess.run(command, check=True)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return 0
+    if args.mkv_action not in {"remove", "rename"} or args.mkv_stream is None:
+        raise RuntimeError(f"{args.mkv_action} için --mkv-stream gereklidir")
+    info = probe_mkv(path)
+    subtitle_streams_found = [stream for stream in info.get("streams", []) if stream.get("codec_type") == "subtitle"]
+    selected = next((stream for stream in subtitle_streams_found if int(stream["index"]) == args.mkv_stream), None)
+    if selected is None:
+        raise RuntimeError(f"Altyazı akışı bulunamadı: {args.mkv_stream}")
+    subtitle_position = subtitle_streams_found.index(selected)
+    temporary = path.with_name(path.stem + ".subtitle-tmp.mkv")
+    command = ["ffmpeg", "-hide_banner", "-y", "-i", str(path)]
+    for existing_stream in info.get("streams", []):
+        if args.mkv_action == "remove" and int(existing_stream["index"]) == args.mkv_stream:
+            continue
+        command += ["-map", f"0:{existing_stream['index']}"]
+    command += ["-c", "copy", *args.ffmpeg_args]
+    if args.mkv_action == "rename":
+        if not args.mkv_title and not args.mkv_language:
+            raise RuntimeError("rename için --mkv-title veya --mkv-language belirtin")
+        if args.mkv_title:
+            command += [f"-metadata:s:s:{subtitle_position}", f"title={args.mkv_title}"]
+        if args.mkv_language:
+            command += [f"-metadata:s:s:{subtitle_position}", f"language={args.mkv_language}"]
+    else:
+        command += ["-c", "copy", *args.ffmpeg_args]
+    command += ["-f", "matroska", str(temporary)]
+    try:
+        subprocess.run(command, check=True)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return 0
+
+
+MEDIA_EXTENSIONS = {".3g2", ".3gp", ".aac", ".aiff", ".alac", ".amr", ".ape", ".asf", ".avi", ".f4v", ".flac", ".flv",
+                    ".m2ts", ".m2v", ".m4a", ".m4v", ".mka", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg",
+                    ".mxf", ".ogg", ".opus", ".ts", ".vob", ".wav", ".webm", ".wma", ".wmv"}
+
+
+def process_video(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path) -> None:
     checkpoint = output.with_name(output.name + ".tr-subtitle-progress.json")
     stat = source.stat()
     model_path = args.translation_model.expanduser().resolve()
     model_stat = model_path.stat() if model_path.is_file() else None
+    subtitle_stat = external_subtitle.stat() if external_subtitle else None
     identity = {"source": str(source), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
                 "whisper_model": args.whisper_model, "language": args.language,
+                "english_subtitle": str(external_subtitle) if external_subtitle else ("embedded" if args.english_exists is not None else None),
+                "subtitle_size": subtitle_stat.st_size if subtitle_stat else None,
+                "subtitle_mtime_ns": subtitle_stat.st_mtime_ns if subtitle_stat else None,
                 "translation_model": str(model_path), "model_size": model_stat.st_size if model_stat else None,
-                "model_mtime_ns": model_stat.st_mtime_ns if model_stat else None}
+                "model_mtime_ns": model_stat.st_mtime_ns if model_stat else None,
+                "ffmpeg_args": args.ffmpeg_args}
     checkpoint_data: dict[str, object] = {}
     translated: list[str] = []
     segments: list[dict[str, object]] = []
-    if checkpoint.is_file():
+    provided_subtitle = None
+    if external_subtitle:
+        provided_subtitle = extract_subtitles(external_subtitle)
+    elif args.english_exists is not None:
+        selected = choose_subtitle(subtitle_streams(source), source)
+        if selected is not None:
+            provided_subtitle = extract_subtitles(source, int(selected["index"]))
+        else:
+            identity["english_subtitle"] = "embedded-whisper"
+
+    if provided_subtitle is not None:
+        segments = provided_subtitle
+        if checkpoint.is_file():
+            try:
+                saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if (all(saved.get(key) == value for key, value in identity.items())
+                        and saved.get("segments") == segments):
+                    saved_translations = saved.get("translated", [])
+                    if isinstance(saved_translations, list) and all(isinstance(item, str) for item in saved_translations):
+                        translated = saved_translations[:len(segments)]
+                    checkpoint_data = saved
+                    print(f"{source.name}: kayıt bulundu; {len(translated)}/{len(segments)} çeviriden sürdürülüyor.", file=sys.stderr)
+            except (OSError, ValueError, TypeError):
+                pass
+    elif checkpoint.is_file():
         try:
             saved = json.loads(checkpoint.read_text(encoding="utf-8"))
             if all(saved.get(key) == value for key, value in identity.items()) and isinstance(saved.get("segments"), list):
@@ -176,19 +487,16 @@ def main() -> int:
                 if isinstance(saved_translations, list) and all(isinstance(item, str) for item in saved_translations):
                     translated = saved_translations[:len(segments)]
                 checkpoint_data = saved
-                print(f"Kayıt bulundu; Whisper yeniden çalıştırılmadan {len(translated)}/{len(segments)} çeviriden sürdürülüyor.", file=sys.stderr)
+                print(f"{source.name}: kayıt bulundu; {len(translated)}/{len(segments)} çeviriden sürdürülüyor.", file=sys.stderr)
         except (OSError, ValueError, TypeError):
             pass
 
     if not segments:
         try:
             whisper = load_whisper_model(args.whisper_model)
-        except ImportError:
-            if sys.platform == "android":
-                parser.error("Whisper bağımlılıkları eksik. README.md içindeki Termux kurulum adımlarını uygulayın.")
-            parser.error("faster-whisper kurulu değil. README.md içindeki kurulum adımlarını izleyin.")
-
-        print(f"Whisper {args.whisper_model}: ses çözümleniyor…", file=sys.stderr)
+        except ImportError as exc:
+            raise RuntimeError("Whisper bağımlılıkları eksik; README.md kurulum adımlarını izleyin.") from exc
+        print(f"{source.name}: Whisper {args.whisper_model} çalışıyor…", file=sys.stderr)
         beam_size = 1 if sys.platform == "android" else 3
         segments_iter, info = whisper.transcribe(str(source), language=args.language, vad_filter=True, beam_size=beam_size)
         progress_done = threading.Event()
@@ -198,7 +506,7 @@ def main() -> int:
         def show_whisper_progress() -> None:
             while not progress_done.wait(15):
                 elapsed = int(time.monotonic() - processing_started)
-                print(f"Whisper çalışıyor: {len(segments)} parça işlendi; {elapsed} saniye geçti.", file=sys.stderr, flush=True)
+                print(f"{source.name}: Whisper {len(segments)} parça işledi; {elapsed} saniye geçti.", file=sys.stderr, flush=True)
                 progress_shown.set()
 
         progress_thread = threading.Thread(target=show_whisper_progress, daemon=True)
@@ -212,11 +520,11 @@ def main() -> int:
             if progress_shown.is_set():
                 print(file=sys.stderr)
     if not segments:
-        raise RuntimeError("Whisper konuşma içeren bir altyazı parçası bulamadı.")
-    detected_language = args.language or (info.language if 'info' in locals() else str(checkpoint_data.get("detected_language", "en")))
+        raise RuntimeError(f"{source.name}: Whisper konuşma içeren altyazı parçası bulamadı.")
+    detected_language = "en" if provided_subtitle is not None else (args.language or (info.language if 'info' in locals() else str(checkpoint_data.get("detected_language", "en"))))
     language_code = detected_language.split("-")[0].lower()
     language_name, language_iso = LANGUAGES.get(language_code, (language_code, language_code))
-    print(f"Algılanan dil: {language_name}; {len(segments)} parça.", file=sys.stderr)
+    print(f"{source.name}: {language_name}; {len(segments)} parça.", file=sys.stderr)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tr-subtitle-") as workdir:
@@ -226,8 +534,7 @@ def main() -> int:
         checkpoint_data.update(identity)
         checkpoint_data.update({"segments": segments, "detected_language": detected_language, "translated": translated})
         atomic_write_json(checkpoint, checkpoint_data)
-        translated = translate(segments, model_path, language_name,
-                               args.save, checkpoint, checkpoint_data, translated)
+        translated = translate(segments, model_path, language_name, args.save, checkpoint, checkpoint_data, translated)
         write_srt(turkish_srt, segments, translated)
 
         fd, temp_name = tempfile.mkstemp(prefix=".tr-subtitle-", suffix=".mkv", dir=output.parent)
@@ -236,17 +543,192 @@ def main() -> int:
         try:
             command = ["ffmpeg", "-hide_banner", "-y", "-i", str(source), "-i", str(original_srt), "-i", str(turkish_srt),
                        "-map", "0:v?", "-map", "0:a?", "-map", "0:d?", "-map", "0:t?", "-map", "1:0", "-map", "2:0",
-                       "-c", "copy", "-c:s", "srt", "-metadata:s:s:0", f"language={language_iso}", "-metadata:s:s:0", "title=Original",
+                       "-c", "copy", *args.ffmpeg_args, "-c:s", "srt", "-metadata:s:s:0", f"language={language_iso}", "-metadata:s:s:0", "title=Original",
                        "-metadata:s:s:1", "language=tur", "-metadata:s:s:1", "title=Türkçe", "-f", "matroska", str(temp_output)]
             subprocess.run(command, check=True)
             os.replace(temp_output, output)
             checkpoint.unlink(missing_ok=True)
         finally:
             temp_output.unlink(missing_ok=True)
-    print(f"Tamamlandı: {output}", file=sys.stderr)
-    if not args.copy and output.suffix.lower() != ".mkv":
-        print("Not: kaynak dosya yolu korundu; içerik Matroska/MKV oldu, ancak dosya uzantısı değişmedi.", file=sys.stderr)
-    return 0
+    print(f"Tamamlandı: {source.name} → {output}", file=sys.stderr)
+
+
+def collect_inputs(values: list[Path]) -> list[Path]:
+    found: set[Path] = set()
+    for value in values:
+        path = value.expanduser().resolve()
+        if path.is_dir():
+            for candidate in path.rglob("*"):
+                if candidate.is_file() and candidate.suffix.lower() in MEDIA_EXTENSIONS and not candidate.stem.endswith("_tr"):
+                    found.add(candidate.resolve())
+        elif path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS:
+            found.add(path)
+        elif path.exists():
+            print(f"Atlandı (video/ses biçimi değil): {path}", file=sys.stderr)
+        else:
+            raise FileNotFoundError(f"Giriş yolu bulunamadı: {path}")
+    return sorted(found)
+
+
+def main() -> int:
+    saved_config = load_profile_config()
+    configured_profile = str(saved_config.get("profile", "mid"))
+    if configured_profile not in PROFILES:
+        configured_profile = "mid"
+    configured_ffmpeg = saved_config.get("ffmpeg_args", [])
+    if not isinstance(configured_ffmpeg, list) or not all(isinstance(item, str) for item in configured_ffmpeg):
+        configured_ffmpeg = []
+    parser = argparse.ArgumentParser(prog="tr-subtitle", description="Yerel Whisper ve OPUS-MT ile video/ses dosyalarına Türkçe altyazı ekler.")
+    parser.add_argument("-i", "--input", nargs="+", type=Path, metavar="YOL", help="İşlenecek dosya veya dizin; birden fazla yol verilebilir")
+    parser.add_argument("-c", "--copy", nargs="*", type=Path, default=None, metavar="YOL",
+                        help="Kaynağı koru; boş bırakılırsa <ad>_tr.mkv oluşturun. Bir hedef dizin veya tek dosya için kaynak ve çıktı yolu verilebilir.")
+    parser.add_argument("-o", "--output", type=Path, help="Tek dosya için çıktı MKV yolu")
+    parser.add_argument("-t", "--thread", type=int, default=1, metavar="SAYI", help="Aynı anda işlenecek video sayısı (varsayılan: 1)")
+    parser.add_argument("-x", "--except", dest="excluded", nargs="+", type=Path, default=[], metavar="YOL", help="Atlanacak dosya veya dizinler")
+    parser.add_argument("-e", "--english-exists", nargs="*", type=Path, default=None, metavar="DOSYA",
+                        help="Videodaki İngilizce altyazıyı kullan; ayrıca video altyazı dosyası çiftleri de verilebilir")
+    parser.add_argument("-f", "--ffmpeg", dest="ffmpeg_raw", nargs=argparse.REMAINDER, help="FFmpeg ek parametreleri (komut satırının sonunda)")
+    parser.add_argument("-p", "--profiles", choices=tuple(PROFILES), default=configured_profile, help=f"İşlem profili (varsayılan: {configured_profile})")
+    parser.add_argument("--mkv", action="store_true", help="MKV altyazı yönetimi arayüzünü aç")
+    parser.add_argument("--mkv-action", choices=("list", "extract", "add", "remove", "rename"), help="MKV altyazı işlemi; betiklerde --mkv-file ile kullanın")
+    parser.add_argument("--mkv-file", type=Path, help="--mkv-action için MKV dosyası")
+    parser.add_argument("--mkv-stream", type=int, help="MKV içindeki global altyazı akış numarası")
+    parser.add_argument("--mkv-subtitle", type=Path, help="add işlemi için altyazı dosyası")
+    parser.add_argument("--mkv-output", type=Path, help="extract işlemi için hedef dosya")
+    parser.add_argument("--mkv-title", help="rename işlemi için altyazı adı")
+    parser.add_argument("--mkv-language", help="add/rename işlemi için dil kodu")
+    parser.add_argument("--configure", action="store_true", help="Profil ve varsayılan FFmpeg parametrelerini kaydet")
+    parser.add_argument("-w", "--whisper-model", choices=("tiny", "base", "small", "medium", "large-v3"), default=None, help="Whisper modelini profil varsayılanı dışında seç")
+    parser.add_argument("-l", "--language", help="Kaynak dili (örn. en); varsayılan otomatik algılama")
+    parser.add_argument("-m", "--translation-model", type=Path, default=DEFAULT_TRANSLATION_MODEL, help=f"İngilizce-Türkçe OPUS GGUF modeli (varsayılan: {DEFAULT_TRANSLATION_MODEL})")
+    parser.add_argument("-s", "--save", type=int, default=3, metavar="PARÇA", help="Çeviri kayıt aralığı (varsayılan: 3)")
+    args = parser.parse_args()
+
+    if args.configure:
+        current = load_profile_config()
+        current_profile = str(current.get("profile", "mid"))
+        if current_profile not in PROFILES:
+            current_profile = "mid"
+        selected_profile = input(f"Varsayılan profil [low/mid/high] ({current_profile}): ").strip().lower() or current_profile
+        if selected_profile not in PROFILES:
+            parser.error("Profil low, mid veya high olmalı")
+        current_ffmpeg = current.get("ffmpeg_args", [])
+        ffmpeg_text = " ".join(current_ffmpeg) if isinstance(current_ffmpeg, list) else ""
+        selected_ffmpeg = input(f"Her zaman kullanılacak FFmpeg parametreleri ({ffmpeg_text}): ").strip()
+        if not selected_ffmpeg:
+            selected_ffmpeg = ffmpeg_text
+        save_profile_config({"profile": selected_profile, "ffmpeg_args": shlex.split(selected_ffmpeg)})
+        print(f"Ayarlar kaydedildi: profil={selected_profile}, FFmpeg={selected_ffmpeg or '(yok)'}")
+        return 0
+
+    args.ffmpeg_args = list(configured_ffmpeg)
+    if args.ffmpeg_raw:
+        args.ffmpeg_args = list(args.ffmpeg_raw)
+        if args.ffmpeg_args and args.ffmpeg_args[0] == "--":
+            args.ffmpeg_args = args.ffmpeg_args[1:]
+    if args.mkv_action:
+        if args.mkv_file is None:
+            parser.error("--mkv-action için --mkv-file gereklidir")
+        try:
+            return manage_mkv_action(args)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            print(f"Hata: {exc}", file=sys.stderr)
+            return 1
+    if args.mkv:
+        return manage_mkv(args.ffmpeg_args)
+    if not args.input:
+        return manage_mkv(args.ffmpeg_args)
+
+    profile = PROFILES[args.profiles]
+    args.whisper_model = args.whisper_model or str(profile["whisper"])
+    if args.translation_model == DEFAULT_TRANSLATION_MODEL and profile["translation"] == "opus":
+        args.translation_model = DEFAULT_TRANSLATION_MODEL
+
+    if args.thread < 1:
+        parser.error("--thread en az 1 olmalı")
+    if args.save < 1:
+        parser.error("--save en az 1 olmalı")
+    if not shutil.which("ffmpeg"):
+        parser.error("ffmpeg bulunamadı")
+    if args.copy is not None and len(args.copy) > 2:
+        parser.error("--copy en fazla hedef dizin veya kaynak ve çıktı dosyası alabilir")
+    if args.output and args.thread != 1:
+        parser.error("--output yalnızca --thread 1 iken kullanılabilir")
+
+    try:
+        sources = collect_inputs(args.input)
+    except FileNotFoundError as exc:
+        parser.error(str(exc))
+    exclusions = [path.expanduser().resolve() for path in args.excluded]
+    sources = [source for source in sources if not any(source == item or item.is_dir() and source.is_relative_to(item) for item in exclusions)]
+    if not sources:
+        parser.error("İşlenecek video/ses dosyası bulunamadı")
+    if args.output and len(sources) != 1:
+        parser.error("--output yalnızca tek giriş dosyası seçildiğinde kullanılabilir")
+    if args.english_exists is not None:
+        subtitle_map: dict[Path, Path] = {}
+        english_paths = args.english_exists
+        if len(english_paths) == 1 and len(sources) == 1:
+            subtitle = english_paths[0].expanduser().resolve()
+            if not subtitle.is_file():
+                parser.error(f"Altyazı dosyası bulunamadı: {subtitle}")
+            subtitle_map[sources[0]] = subtitle
+            english_paths = []
+        if len(english_paths) % 2:
+            parser.error("--english-exists dosya eşleştirmeleri video altyazı çiftleri halinde verilmelidir")
+        for index in range(0, len(english_paths), 2):
+            video = english_paths[index].expanduser().resolve()
+            subtitle = english_paths[index + 1].expanduser().resolve()
+            if not video.is_file() or not subtitle.is_file():
+                parser.error(f"--english-exists eşleştirmesinde dosya bulunamadı: {video} / {subtitle}")
+            subtitle_map[video] = subtitle
+        if any(source not in subtitle_map for source in sources) and not shutil.which("ffprobe"):
+            parser.error("ffprobe bulunamadı; videodaki altyazıları taramak için ffprobe gereklidir")
+    else:
+        subtitle_map = {}
+
+    copy_paths = [path.expanduser().resolve() for path in args.copy] if args.copy is not None else []
+    explicit_outputs: dict[Path, Path] = {}
+    copy_dir: Path | None = None
+    if len(copy_paths) == 1:
+        copy_dir = copy_paths[0]
+        if copy_dir.exists() and not copy_dir.is_dir():
+            parser.error(f"--copy hedefi bir dizin olmalı: {copy_dir}")
+    elif len(copy_paths) == 2:
+        explicit_outputs[copy_paths[0]] = copy_paths[1]
+        if copy_paths[0] not in sources:
+            parser.error("--copy kaynak dosyası -i/--input ile seçilenler arasında olmalı")
+    outputs: list[Path] = []
+    for source in sources:
+        if source in explicit_outputs:
+            output = explicit_outputs[source]
+        elif args.output:
+            output = args.output.expanduser().resolve()
+        elif copy_dir:
+            output = copy_dir / f"{source.stem}_tr.mkv"
+        elif args.copy is not None:
+            output = source.with_name(f"{source.stem}_tr.mkv")
+        else:
+            output = source
+        if output == source and args.copy is not None:
+            parser.error(f"Kaynak dosya hedef olarak kullanılamaz: {source}")
+        if output.exists() and output != source and args.copy is None:
+            parser.error(f"Çıktı yolu mevcut: {output}")
+        outputs.append(output)
+    if len(set(outputs)) != len(outputs):
+        parser.error("Birden fazla giriş aynı çıktı dosyasına yönlendiriliyor")
+    failures = 0
+    with ThreadPoolExecutor(max_workers=args.thread) as executor:
+        futures = {executor.submit(process_video, source, args, subtitle_map.get(source), output): source
+                   for source, output in zip(sources, outputs)}
+        for future in as_completed(futures):
+            source = futures[future]
+            try:
+                future.result()
+            except Exception as exc:
+                failures += 1
+                print(f"Hata ({source.name}): {exc}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

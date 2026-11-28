@@ -1,57 +1,106 @@
 # tr-subtitle
 
-Yerel Whisper konuşma tanıma ve OPUS-MT çevirisiyle özgün ve Türkçe altyazı izlerini MKV dosyasına ekleyen komut satırı aracı. Medya işleme internet kullanmaz; modeller ilk kurulumda indirilir. Varsayılan Whisper modeli Ubuntu'da `small`, Termux'ta `base`'tir. `large` seçeneği sunulmaz.
+Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çevirir ve iki altyazı izini FFmpeg ile MKV dosyasına ekler. Çeviri için OPUS-MT Marian GGUF ve CrispASR kullanılır. Model dosyaları ilk kurulumda indirilir; medya içeriği çevrimdışı işlenir.
 
-## Termux kurulumu
+## Desteklenen sistemler
 
-Depoyu Termux içinde açıp çalıştırın:
+- Linux x86_64 masaüstü (Ubuntu/Debian)
+- Linux ARM64
+- Termux / Android ARM64
 
-```bash
-./setup-model.sh
-```
+Windows için kurulum betiği sağlanmıyor. Bu değişikliklerle x86_64 masaüstü kurulum yolu eklendi; bu ortamda gerçek x86_64 medya testi yapılmadı.
 
-Betik Termux bağımlılıklarını kurar, `CrispASR` çeviri aracını derler, Whisper `base` modelini doğrular ve İngilizce-Türkçe OPUS-MT GGUF modelini indirir. İlk derleme telefonun hızına göre uzun sürebilir. Betiği yeniden çalıştırmak tamamlanmış kurulumları korur.
+## Linux masaüstü kurulumu
 
-Termux'ta PyAV bulunmadığından uygulama faster-whisper ses çözümlemesini sistem FFmpeg'i ile yapar. CPU int8 desteği yoksa Whisper float32 kipinde çalışır; bu daha fazla bellek tüketir ve daha yavaştır.
-
-## Ubuntu / proot kurulumu
+Depoyu klonladıktan sonra Ubuntu/Debian'da sistem araçlarını ve Python sanal ortam desteğini kurun:
 
 ```bash
 sudo apt update
 sudo apt install -y python3 python3-venv python3-pip ffmpeg curl cmake git build-essential
+cd tr-subtitle
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-mkdir -p "$HOME/.local/share/tr-subtitle"
-git clone --depth 1 https://github.com/CrispStrobe/CrispASR.git "$HOME/.local/share/tr-subtitle/CrispASR"
-cmake -S "$HOME/.local/share/tr-subtitle/CrispASR" -B "$HOME/.local/share/tr-subtitle/CrispASR/build" -DCMAKE_BUILD_TYPE=Release -DGGML_OPENMP=ON
-cmake --build "$HOME/.local/share/tr-subtitle/CrispASR/build" --config Release -j2 --target crispasr
-export PATH="$HOME/.local/share/tr-subtitle/CrispASR/build/bin:$PATH"
-./setup-model.sh
+./manage-ts.sh
 ```
 
-## Model
+`manage-ts.sh`, Python bağımlılıklarını sanal ortama kurar, CrispASR'ı derleyip `~/.local/bin/crispasr` konumuna yerleştirir ve seçtiğiniz Whisper profillerini hazırlar. Uygulama CrispASR'ı PATH üzerinde ya da bu kurulum konumunda bulur. Yeni terminal açınca da kullanmak için her oturumda sanal ortamı etkinleştirin. Model yönetimi için `curl` veya `wget` gereklidir.
 
-Çeviride `Helsinki-NLP/opus-mt-tc-big-en-tr` OPUS-MT modeli, Q8_0 GGUF sürümüyle kullanılır (yaklaşık 250 MB). Model İngilizceden Türkçeye çeviri içindir. OPUS-MT Marian tabanlı bir makine çevirisi modelidir; sohbet modeli gibi önceki altyazı satırlarını bağlam olarak tutmaz. Her altyazı satırı bağımsız çevrilir. Uzun bağlam denemeleriyle çevrim aralığını değiştirme işi henüz yapılmadı.
+## Termux kurulumu
 
-Model ilk kurulumda indirilir. Kaynak model [Helsinki-NLP/opus-mt-tc-big-en-tr](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-tr) lisans ve atıf bilgileriyle dağıtılır; GGUF dönüşümü `cstr/opus-mt-tc-big-en-tr-GGUF` deposundandır.
+Depoyu Termux'a alıp klasörüne girdikten sonra yöneticiyi çalıştırın:
+
+```bash
+pkg install -y git
+cd tr-subtitle
+./manage-ts.sh
+```
+
+Yönetici eksik Termux paketlerini ve Python bağımlılıklarını kurar, CrispASR'ı gerekirse derler ve seçtiğiniz modelleri indirir. Termux'ta PyAV kullanılmadığından uygulama Whisper ses çözümlemesi için sistem FFmpeg'ini kullanır. CPU int8 desteklemiyorsa Whisper float32 çalışır; bu daha çok bellek ve süre gerektirir.
+
+## Profiller ve ayarlar
+
+`manage-ts.sh` menüsünden profilleri kurabilir, varsayılan profili ve kalıcı FFmpeg seçeneklerini değiştirebilir, profil önbelleklerini kaldırabilirsiniz. İlk kurulumda menüden **Profilleri/modeli kur veya güncelle** seçin.
+
+| Profil | Whisper | Çeviri |
+| --- | --- | --- |
+| `low` | `base` | OPUS-MT |
+| `mid` (varsayılan) | `medium` | OPUS-MT |
+| `high` | `large-v3` | OPUS-MT |
+
+`high` için daha büyük bir çeviri modeli henüz seçilmedi. Yönetici `high` seçildiğinde `large-v3` dosyalarını indirir ama modeli yükleyip çalıştırmaz. Uygulamayı `--profiles high` ile çalıştırmak ise bu modeli kullanır ve daha fazla kaynak gerektirir.
+
+Varsayılan profili uygulamada anlık olarak değiştirebilirsiniz:
+
+```bash
+./tr-subtitle -p low -i video.mkv --copy
+./tr-subtitle --profiles mid -i video.mkv --copy
+```
+
+`./tr-subtitle --configure` uygulama içinden de varsayılan profili ve FFmpeg seçeneklerini kaydeder. Ayarlar `~/.config/tr-subtitle/config.json` dosyasındadır. Yönetici menüsünde boş FFmpeg girişi mevcut ayarları korur, `-` ise temizler. `manage-ts.sh --remove` kaldırma menüsünü açar; OPUS ve Whisper dosyaları için ayrı onay ister. `manage-ts.sh --install-profile low|mid|high` menüsüz kurulum sağlar.
+
+## Çeviri modeli
+
+`Helsinki-NLP/opus-mt-tc-big-en-tr` İngilizceden Türkçeye çeviri için kullanılır; uygulama Q8_0 GGUF sürümünü çalıştırır (yaklaşık 250 MB). Model konuşma geçmişi tutmaz ve altyazı satırlarını ayrı ayrı çevirir. [Kaynak modelin kartı ve lisansı](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-tr); [GGUF deposu](https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF).
 
 ## Kullanım
 
 ```bash
-./tr-subtitle video.mp4 --copy --language en
-./tr-subtitle video.mp4 --copy --whisper-model base --language en
-./tr-subtitle video.mp4 --copy --translation-model ~/models/opus.gguf
-./tr-subtitle video.mp4 --copy --save 5
+./tr-subtitle -i video.mp4 --copy --language en
+./tr-subtitle -i video.mp4 --copy --profiles low
+./tr-subtitle -i video.mp4 --copy --english-exists
+./tr-subtitle -i video.mp4 --copy --english-exists subtitles.srt
+./tr-subtitle --input video1.mkv video2.mp4 --thread 2 --copy ./converted
+./tr-subtitle -i ./films --thread 3 --except ./films/skip.mkv ./archive
+./tr-subtitle -i video.mkv --english-exists video.mkv subtitles.srt
+./tr-subtitle -i video.mkv -f -c:v libx265 -crf 28
 ```
 
-Varsayılan olarak işlem başarıyla tamamlanınca giriş dosyası aynı yolda MKV içeriğiyle atomik olarak değiştirilir. Uzantı `.mkv` değilse dosya adı korunur fakat uzantı da değişmez; oynatıcı uzantıya göre biçim seçiyorsa `.mkv` olarak yeniden adlandırın. `-c`/`--copy` kaynak dosyayı korur ve `video_tr.mkv` üretir. `--output yol.mkv` çıktı yolunu belirler. İki altyazı izi özgün metin ve Türkçe çeviridir; video/ses akışları yeniden kodlanmadan aktarılır.
+`-i/--input` video/ses dosyası veya dizin alır; birden fazla yol verilebilir. Yalnızca desteklenen video ve ses uzantıları işlenir. `-t/--thread` eşzamanlı dosya sayısını belirler (varsayılan `1`), `-x/--except` dosya veya dizinleri atlar. `--english-exists`, gömülü İngilizce altyazıyı kullanır; birden fazla olası iz varsa seçim ister. Harici altyazı dosyaları tek dosyada doğrudan, çoklu girişte video/altyazı çiftleri olarak verilebilir. `-f/--ffmpeg` ek FFmpeg seçeneklerini alır ve komutun sonunda kullanılmalıdır.
 
-Çeviri ilerlemesi varsayılan olarak her 3 altyazıda bir, çıktı dosyasının yanında `.tr-subtitle-progress.json` dosyasına kaydedilir. `-s 10` veya `--save 10` ile kayıt aralığını 10 altyazı yapabilirsiniz. Aynı komutu tekrar çalıştırmak, kaynak video ve model dosyaları değişmediyse kayıtlı Whisper dökümünü ve çevirileri kullanarak kaldığı yerden sürdürür. Başarılı işlem sonunda ilerleme dosyası silinir; yarıda kesilen işlemde dosyayı silmeyin.
+Varsayılan işlem kaynak dosyasını günceller. `-c/--copy` kaynak dosyayı korur ve `<ad>_tr.mkv` üretir; hedef dizin veya tek dosya için kaynak/çıktı çifti de verilebilir. `--output` tek dosyanın hedefini belirler.
 
-## Sorun giderme
+Çeviri ilerlemesi her 3 altyazıda bir çıktı yanındaki `.tr-subtitle-progress.json` dosyasına kaydedilir. Aynı komutu yeniden çalıştırmak altyazı çıkarımını ve tamamlanmış çevirileri sürdürür; başarılı işlem sonunda kayıt silinir.
 
-- `crispasr` bulunamıyorsa Termux'ta `./setup-model.sh` çalıştırın; Ubuntu'da `CrispASR/build/bin` dizinini `PATH` içine ekleyin.
-- OPUS-MT yalnızca İngilizce kaynak metni destekler; İngilizce otomatik algılanmazsa `--language en` kullanın.
-- 8 GB RAM'li telefonlarda Whisper `base` veya `tiny` seçmek bellek tüketimini azaltabilir. `small` daha iyi tanıma sunabilir ama CPU'da yavaştır.
-- Tamamen çevrimdışı kullanım için Whisper önbelleği, OPUS GGUF dosyası ve `crispasr` binary'si cihazda kalmalıdır.
+## MKV altyazı yönetimi
+
+Uygulamayı giriş dosyası olmadan veya `--mkv` ile çalıştırınca etkileşimli MKV menüsü açılır. Betikler için aynı işlemler `--mkv-action` ile kullanılabilir:
+
+```bash
+./tr-subtitle --mkv-action list --mkv-file video.mkv
+./tr-subtitle --mkv-action extract --mkv-file video.mkv --mkv-stream 2 --mkv-output english.srt
+./tr-subtitle --mkv-action add --mkv-file video.mkv --mkv-subtitle turkish.srt --mkv-language tur --mkv-title Türkçe
+./tr-subtitle --mkv-action remove --mkv-file video.mkv --mkv-stream 2
+./tr-subtitle --mkv-action rename --mkv-file video.mkv --mkv-stream 2 --mkv-title English --mkv-language eng
+```
+
+Akış numarası `ffprobe`/`list` çıktısındaki global stream numarasıdır. Değişiklikler geçici MKV başarıyla oluşturulduktan sonra kaynak dosyanın yerine geçirilir.
+
+## Geliştirme ve doğrulama
+
+```bash
+python -m py_compile tr-subtitle
+bash -n manage-ts.sh
+./tr-subtitle --help
+```
+
+Gerçek medya işleme için `ffmpeg`, `ffprobe`, faster-whisper, CrispASR ve OPUS GGUF gerekir. Modelleri, sanal ortamları ve medya/test çıktılarını Git'e eklemeyin. Masaüstü x86_64 üzerinde medya testi henüz yapılmadı.

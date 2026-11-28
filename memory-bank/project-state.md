@@ -2,20 +2,31 @@
 
 ## Purpose
 
-`tr-subtitle` transcribes media locally with faster-whisper, translates subtitles to Turkish, and muxes original and Turkish subtitle tracks into Matroska with FFmpeg.
+`tr-subtitle` transcribes media with faster-whisper, translates English cues to Turkish with OPUS-MT Marian GGUF through CrispASR, and muxes subtitle tracks into Matroska with FFmpeg.
+
+## Supported platforms
+
+- Linux x86_64 desktop (Ubuntu/Debian documented)
+- Linux ARM64
+- Termux / Android ARM64
+- Windows is not currently supported by the Bash setup manager.
+
+Desktop x86_64 paths are implemented, including CPU compute-type detection and CrispASR installation under `~/.local/bin`. A full desktop media run is still pending; the user plans to perform that test on their PC.
 
 ## Runtime and setup
 
-- Termux is the primary deployment environment; Ubuntu/proot is also documented.
-- Termux Whisper defaults to `base`; Ubuntu defaults to `small`.
-- OPUS-MT Marian GGUF is the selected English-to-Turkish translator.
-- Termux uses CrispASR's `crispasr` executable for Marian GGUF translation.
-- Default translation model path: `~/.local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf`.
-- `setup-model.sh` installs dependencies/model and builds CrispASR on Termux.
-- Subtitle translation checkpoints every 3 cues by default (`-s/--save` changes the interval), and resumes from the checkpoint.
-- Generated models, environments, media, and build trees are not versioned.
+- `manage-ts.sh` is the setup/model manager. With no arguments it opens the interactive menu; it can install selected profiles and remove model caches.
+- Profiles: `low` = Whisper `base`; `mid` = `medium` and is the default; `high` = `large-v3`. All use OPUS-MT until a future high-profile translator is selected.
+- Manager installation downloads `large-v3` without loading it. Selecting `--profiles high` in the app runs it.
+- OPUS GGUF default: `~/.local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf`.
+- User configuration: `~/.config/tr-subtitle/config.json`.
+- Termux replaces PyAV decoding with FFmpeg; desktop Linux uses faster-whisper's normal audio decoder.
+- Whisper chooses int8 if supported by CTranslate2 on the current CPU, otherwise float32.
+- Translation checkpoints are written beside each output every 3 cues by default.
+- Models, caches, virtual environments, build output, and media are not committed.
 
-## User constraints
+## CLI capabilities
 
-- Do not update the application based on long-context benchmark outcomes until the user reviews and approves those outcomes.
-- Keep benchmark prose literary and compare OPUS output at incrementally larger input sizes.
+- Batch video/audio inputs and directories, worker count, exclusions, external/embedded English subtitles, and per-run FFmpeg options.
+- Default interactive MKV subtitle manager and scriptable `--mkv-action` operations.
+- Low/mid/high profile selection with `-p`/`--profiles`.

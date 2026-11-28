@@ -1,7 +1,8 @@
 # Decisions
 
-- Use `Helsinki-NLP/opus-mt-tc-big-en-tr` converted to Q8_0 GGUF (`cstr/opus-mt-tc-big-en-tr-GGUF`) as the translation model.
-- Keep checkpoint interval at 3 subtitle cues unless the user chooses otherwise.
-- Keep long-input benchmark results separate from code changes until the user approves the tested safe interval.
-- Do not treat OPUS as a chat model: each request is a translation input and does not carry conversational memory from previous requests.
-- Benchmark candidate: a combined translation request should stay at 5 subtitle lines or fewer. The current app remains one cue per request because multi-cue outputs lost or distorted lines and cannot be safely aligned back to cues.
+- Use Helsinki-NLP OPUS-MT English-to-Turkish Marian in Q8_0 GGUF through CrispASR. A local M2M100 1.2B int8 ONNX sample comparison produced malformed/repetitive Turkish, so OPUS remains active.
+- Translate one subtitle cue per model request. The local long-input benchmark showed drift/truncation when cues were combined; keep its results under `benchmarks/opus-local/`.
+- Default to the `mid` profile and Whisper `medium`. `low` uses `base`; `high` uses `large-v3`. All currently use OPUS-MT.
+- The manager downloads high-profile Whisper weights without loading/inference. The application can run that profile when explicitly selected.
+- Save translation progress every three cues by default. Preserve cue order/timestamps and replace destination media only after FFmpeg succeeds.
+- Keep generated media, model weights, caches, and temporary benchmark artifacts outside Git.

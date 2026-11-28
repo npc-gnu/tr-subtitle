@@ -1,5 +1,6 @@
 # Local environments and downloaded/build artifacts
 .venv/
+.env/
 source/
 CrispASR/
 build/
@@ -7,12 +8,50 @@ dist/
 *.egg-info/
 __pycache__/
 *.py[cod]
+
+# Downloaded models and temporary checkpoints
 *.gguf
-*.mkv
-*.mp4
-*.wav
-*.srt
+*.bin
+*.onnx
+*.part
 *.tr-subtitle-progress.json
+*.tr-subtitle-progress.json.tmp
+*.tmp
+
+# Local media and generated subtitles
+*.3g2
+*.3gp
+*.aac
+*.aiff
+*.alac
+*.amr
+*.ape
+*.asf
+*.avi
+*.f4v
+*.flac
+*.flv
+*.m2ts
+*.m2v
+*.m4a
+*.m4v
+*.mka
+*.mkv
+*.mov
+*.mp3
+*.mp4
+*.mpeg
+*.mpg
+*.mxf
+*.ogg
+*.opus
+*.srt
+*.ts
+*.vob
+*.wav
+*.webm
+*.wma
+*.wmv
 
 # Locally cloned legacy dependency; setup no longer needs this tree.
 llama.cpp/
