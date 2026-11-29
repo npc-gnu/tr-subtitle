@@ -204,12 +204,38 @@ install_high_translator() {
   python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2' 'torch>=2.6'
   temp_dir="$(mktemp -d "${high_model_dir}.download.XXXXXX")"
   echo "TranslateGemma 12B high modeli indiriliyor (büyük indirme; disk alanı ve bellek gerekir)…"
-  if [[ -n "$token" ]] && HF_TOKEN="$token" python3 - "$high_repo" "$temp_dir" <<'PY'
+  local hf_pid hf_status previous_size current_size idle_seconds
+  if [[ -n "$token" ]]; then
+    HF_TOKEN="$token" python3 - "$high_repo" "$temp_dir" >"${temp_dir}/.hf-download.log" 2>&1 <<'PY' &
 import os, sys
 from huggingface_hub import snapshot_download
 snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], token=os.environ["HF_TOKEN"])
 PY
-  then
+    hf_pid=$!
+    previous_size=-1
+    idle_seconds=0
+    while kill -0 "$hf_pid" 2>/dev/null; do
+      sleep 15
+      current_size="$(du -sb "$temp_dir" 2>/dev/null | awk '{print $1}')"
+      current_size="${current_size:-0}"
+      if [[ "$current_size" != "$previous_size" ]]; then
+        previous_size="$current_size"
+        idle_seconds=0
+      else
+        idle_seconds=$((idle_seconds + 15))
+      fi
+      if (( idle_seconds >= 180 )); then
+        echo "HF aktarımı 3 dakika ilerlemedi; Git LFS yedeğine geçiliyor…" >&2
+        kill "$hf_pid" 2>/dev/null || true
+        break
+      fi
+    done
+    if wait "$hf_pid"; then hf_status=0; else hf_status=$?; fi
+  else
+    hf_status=1
+  fi
+  rm -f "${temp_dir}/.hf-download.log"
+  if [[ "$hf_status" == 0 ]]; then
     mv "$temp_dir" "$high_model_dir"
     echo "TranslateGemma HF istemcisiyle indirildi."
     return 0
