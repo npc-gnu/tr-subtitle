@@ -333,6 +333,7 @@ install_profile_model() {
   case "$profile" in low) whisper_model=base;; mid) whisper_model=medium;; high) whisper_model=large-v3;; esac
   echo "Profil $profile için Whisper $whisper_model hazırlanıyor…"
   if [[ "$profile" == "high" ]]; then
+    install_high_translator
     if "$is_termux"; then
       python - "$whisper_model" <<'PY'
 import sys
@@ -348,7 +349,6 @@ snapshot_download(repo_id=f"Systran/faster-whisper-{sys.argv[1]}")
 print(f"Whisper {sys.argv[1]} indirildi; yüklenip çalıştırılmadı.")
 PY
     fi
-    install_high_translator
     return
   fi
   if "$is_termux"; then
