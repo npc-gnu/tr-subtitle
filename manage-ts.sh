@@ -182,11 +182,20 @@ load_high_token() {
 import pathlib, sys
 for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
     line = line.strip()
-    if line.startswith(("HF_TOKEN=", "HUGGINGFACE_HUB_TOKEN=")):
-        value = line.split("=", 1)[1].strip().strip("\"'")
-        if value:
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("export "):
+        line = line[7:].strip()
+    if "=" in line:
+        name, value = line.split("=", 1)
+        name = name.strip().upper()
+        value = value.strip().strip("\"'")
+        if value and ("TOKEN" in name or "API_KEY" in name or not name):
             print(value)
             break
+    elif line:
+        print(line.strip("\"'"))
+        break
 PY
 )"
   fi
@@ -244,10 +253,13 @@ PY
   rm -rf "$temp_dir"
   temp_dir="$(mktemp -d "${high_model_dir}.download.XXXXXX")"
   if ! git lfs version >/dev/null 2>&1; then
-    if "$is_termux"; then pkg install -y git-lfs || true
-    elif command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y git-lfs || true
+    if "$is_termux"; then
+      pkg install -y git-lfs || { echo "Git LFS kurulamadı; fallback indirme yapılamıyor." >&2; return 1; }
+    elif command -v apt-get >/dev/null 2>&1; then
+      sudo apt-get install -y git-lfs || { echo "Git LFS kurulamadı; fallback indirme yapılamıyor." >&2; return 1; }
     fi
   fi
+  git lfs version >/dev/null 2>&1 || { echo "Git LFS kurulu değil; fallback indirme yapılamıyor." >&2; return 1; }
   if [[ -n "$token" ]]; then
     local askpass="${temp_dir}/.askpass"
     cat > "$askpass" <<'SH'
@@ -265,7 +277,7 @@ SH
       return 1
     fi
   else
-    GIT_LFS_SKIP_SMUDGE=1 git clone "https://huggingface.co/${high_repo}" "$temp_dir/repo" || { rm -rf "$temp_dir"; return 1; }
+    GIT_LFS_SKIP_SMUDGE=1 git clone "git@hf.co:${high_repo}" "$temp_dir/repo" || { rm -rf "$temp_dir"; return 1; }
     git -C "$temp_dir/repo" lfs pull || { rm -rf "$temp_dir"; return 1; }
   fi
   [[ -s "${temp_dir}/repo/config.json" ]] || { rm -rf "$temp_dir"; echo "Git LFS tamamlandı ancak model dosyaları eksik." >&2; return 1; }
