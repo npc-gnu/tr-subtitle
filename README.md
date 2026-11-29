@@ -86,14 +86,15 @@ Varsayılan işlem kaynak dosyasını günceller. `-c/--copy` kaynak dosyayı ko
 Uygulamayı giriş dosyası olmadan veya `--mkv` ile çalıştırınca etkileşimli MKV menüsü açılır. Betikler için aynı işlemler `--mkv-action` ile kullanılabilir:
 
 ```bash
-./tr-subtitle --mkv-action list --mkv-file video.mkv
-./tr-subtitle --mkv-action extract --mkv-file video.mkv --mkv-stream 2 --mkv-output english.srt
-./tr-subtitle --mkv-action add --mkv-file video.mkv --mkv-subtitle turkish.srt --mkv-language tur --mkv-title Türkçe
-./tr-subtitle --mkv-action remove --mkv-file video.mkv --mkv-stream 2
-./tr-subtitle --mkv-action rename --mkv-file video.mkv --mkv-stream 2 --mkv-title English --mkv-language eng
+./tr-subtitle --mkv-action list -i video.mkv
+./tr-subtitle --mkv-action extract -i video.mkv --mkv-stream 2 --mkv-output english.srt
+./tr-subtitle --mkv-action add -i video.mkv --mkv-subtitle turkish.srt --mkv-language tur --mkv-title Türkçe
+./tr-subtitle --mkv-action remove -i video.mkv --mkv-stream 2
+./tr-subtitle --mkv-action remove -i . --mkv-subtitle all
+./tr-subtitle --mkv-action rename -i video.mkv --mkv-stream 2 --mkv-title English --mkv-language eng
 ```
 
-Akış numarası `ffprobe`/`list` çıktısındaki global stream numarasıdır. Değişiklikler geçici MKV başarıyla oluşturulduktan sonra kaynak dosyanın yerine geçirilir.
+`-i` birden fazla dosya veya dizin kabul eder; dizinlerde desteklenen medya uzantıları taranır. `--mkv-subtitle all` yalnızca `remove` işleminde kullanılır ve her hedef dosyadaki tüm altyazı izlerini siler. Etkileşimli menüde `r` seçiliyken birden fazla akış numarası (ör. `3 4`) girilebilir; ad ve dil her akış için sorulur. Akış numarası `list` çıktısındaki global stream numarasıdır. Değişiklikler geçici MKV başarıyla oluşturulduktan sonra kaynak dosyanın yerine geçirilir.
 
 ## Geliştirme ve doğrulama
 

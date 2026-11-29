@@ -306,14 +306,49 @@ def manage_mkv_file(path: Path, ffmpeg_args: list[str]) -> None:
     if choice not in {"a", "d", "r"} or not subtitles:
         print("Geçerli bir seçim yapın; altyazı izi yoksa dosyaya ekleyebilirsiniz.")
         return
-    selected_number = input("Yukarıdaki akış numarası: ").strip()
-    if not selected_number.isdigit() or not 1 <= int(selected_number) <= len(streams):
+    selected_text = input("Yukarıdaki akış numarası: ").strip()
+    selected_numbers = selected_text.split()
+    if not selected_numbers or any(not number.isdigit() or not 1 <= int(number) <= len(streams) for number in selected_numbers):
         print("Geçersiz akış numarası.")
         return
-    stream = streams[int(selected_number) - 1]
-    if stream.get("codec_type") != "subtitle":
-        print("Seçilen akış altyazı değil.")
+    selected_streams = [streams[int(number) - 1] for number in selected_numbers]
+    if len({int(stream["index"]) for stream in selected_streams}) != len(selected_streams):
+        print("Aynı akış numarası birden fazla kez seçilemez.")
         return
+    if any(stream.get("codec_type") != "subtitle" for stream in selected_streams):
+        print("Seçilen akışlardan biri altyazı değil.")
+        return
+    if choice != "r" and len(selected_streams) != 1:
+        print("Dışa aktarma veya silme için tek akış numarası girin.")
+        return
+    if choice == "r" and len(selected_streams) > 1:
+        updates: dict[int, tuple[str, str]] = {}
+        for stream in selected_streams:
+            stream_number = streams.index(stream) + 1
+            tags = stream.get("tags", {})
+            print(f"Akış {stream_number}: {tags.get('language', 'und')} / {tags.get('title', '')}")
+            title = input("Yeni iz adı (boş = değiştirme): ").strip()
+            language = input("Yeni dil kodu (boş = değiştirme): ").strip()
+            updates[subtitles.index(stream)] = (title, language)
+        temporary = path.with_name(path.stem + ".subtitle-tmp.mkv")
+        command = ["ffmpeg", "-hide_banner", "-y", "-i", str(path)]
+        for existing_stream in streams:
+            command += ["-map", f"0:{existing_stream['index']}"]
+        command += ["-c", "copy", *ffmpeg_args]
+        for subtitle_position, (title, language) in updates.items():
+            if title:
+                command += [f"-metadata:s:s:{subtitle_position}", f"title={title}"]
+            if language:
+                command += [f"-metadata:s:s:{subtitle_position}", f"language={language}"]
+        command += ["-f", "matroska", str(temporary)]
+        try:
+            subprocess.run(command, check=True)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        print("Altyazı izleri güncellendi.")
+        return
+    stream = selected_streams[0]
     global_index = int(stream["index"])
     subtitle_position = subtitles.index(stream)
     if choice == "a":
@@ -341,12 +376,20 @@ def manage_mkv_file(path: Path, ffmpeg_args: list[str]) -> None:
     finally:
         temporary.unlink(missing_ok=True)
     print("Altyazı izi güncellendi.")
-
-
-def manage_mkv(ffmpeg_args: list[str]) -> int:
+def manage_mkv(ffmpeg_args: list[str], initial_path: Path | None = None) -> int:
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         print("MKV yönetimi için ffmpeg ve ffprobe gerekli.", file=sys.stderr)
         return 1
+    if initial_path is not None:
+        path = initial_path.expanduser().resolve()
+        if not path.is_file():
+            print(f"Dosya bulunamadı: {path}", file=sys.stderr)
+            return 1
+        try:
+            manage_mkv_file(path, ffmpeg_args)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            print(f"Hata: {exc}", file=sys.stderr)
+            return 1
     while True:
         print("\nMKV altyazı yöneticisi\n[1] Dosya aç\n[q] Çıkış")
         choice = input("Seçim: ").strip().lower()
@@ -364,8 +407,8 @@ def manage_mkv(ffmpeg_args: list[str]) -> int:
             print(f"Hata: {exc}", file=sys.stderr)
 
 
-def manage_mkv_action(args: argparse.Namespace) -> int:
-    path = args.mkv_file.expanduser().resolve()
+def manage_mkv_action_for_file(args: argparse.Namespace, path: Path) -> int:
+    path = path.expanduser().resolve()
     if not path.is_file():
         raise RuntimeError(f"MKV dosyası bulunamadı: {path}")
     if args.mkv_action == "list":
@@ -382,12 +425,13 @@ def manage_mkv_action(args: argparse.Namespace) -> int:
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", f"0:{args.mkv_stream}", "-c", "copy", str(args.mkv_output)], check=True)
         return 0
     if args.mkv_action == "add":
-        if args.mkv_subtitle is None or not args.mkv_subtitle.is_file():
+        subtitle_path = Path(args.mkv_subtitle).expanduser() if args.mkv_subtitle else None
+        if subtitle_path is None or not subtitle_path.is_file():
             raise RuntimeError("add için mevcut --mkv-subtitle dosyası gereklidir")
         info = probe_mkv(path)
         subtitle_count = sum(stream.get("codec_type") == "subtitle" for stream in info.get("streams", []))
         temporary = path.with_name(path.stem + ".subtitle-tmp.mkv")
-        command = ["ffmpeg", "-hide_banner", "-y", "-i", str(path), "-i", str(args.mkv_subtitle),
+        command = ["ffmpeg", "-hide_banner", "-y", "-i", str(path), "-i", str(subtitle_path),
                    "-map", "0", "-map", "1:0", "-c", "copy", *args.ffmpeg_args,
                    f"-metadata:s:s:{subtitle_count}", f"language={args.mkv_language or 'und'}"]
         if args.mkv_title:
@@ -399,18 +443,23 @@ def manage_mkv_action(args: argparse.Namespace) -> int:
         finally:
             temporary.unlink(missing_ok=True)
         return 0
-    if args.mkv_action not in {"remove", "rename"} or args.mkv_stream is None:
-        raise RuntimeError(f"{args.mkv_action} için --mkv-stream gereklidir")
+    remove_all = args.mkv_action == "remove" and args.mkv_subtitle is not None and str(args.mkv_subtitle).lower() == "all"
+    if args.mkv_action not in {"remove", "rename"} or (args.mkv_stream is None and not remove_all):
+        raise RuntimeError(f"{args.mkv_action} için --mkv-stream gereklidir (tüm izleri silmek için --mkv-subtitle all)")
     info = probe_mkv(path)
     subtitle_streams_found = [stream for stream in info.get("streams", []) if stream.get("codec_type") == "subtitle"]
-    selected = next((stream for stream in subtitle_streams_found if int(stream["index"]) == args.mkv_stream), None)
-    if selected is None:
-        raise RuntimeError(f"Altyazı akışı bulunamadı: {args.mkv_stream}")
-    subtitle_position = subtitle_streams_found.index(selected)
+    if not subtitle_streams_found:
+        print(f"Altyazı izi yok, atlandı: {path}")
+        return 0
+    if not remove_all:
+        selected = next((stream for stream in subtitle_streams_found if int(stream["index"]) == args.mkv_stream), None)
+        if selected is None:
+            raise RuntimeError(f"Altyazı akışı bulunamadı: {args.mkv_stream}")
+        subtitle_position = subtitle_streams_found.index(selected)
     temporary = path.with_name(path.stem + ".subtitle-tmp.mkv")
     command = ["ffmpeg", "-hide_banner", "-y", "-i", str(path)]
     for existing_stream in info.get("streams", []):
-        if args.mkv_action == "remove" and int(existing_stream["index"]) == args.mkv_stream:
+        if args.mkv_action == "remove" and existing_stream.get("codec_type") == "subtitle" and (remove_all or int(existing_stream["index"]) == args.mkv_stream):
             continue
         command += ["-map", f"0:{existing_stream['index']}"]
     command += ["-c", "copy", *args.ffmpeg_args]
@@ -430,6 +479,27 @@ def manage_mkv_action(args: argparse.Namespace) -> int:
     finally:
         temporary.unlink(missing_ok=True)
     return 0
+
+
+def manage_mkv_action(args: argparse.Namespace) -> int:
+    if not args.input:
+        raise RuntimeError("--mkv-action için -i ile dosya veya dizin belirtin")
+    try:
+        remove_all = args.mkv_action == "remove" and args.mkv_subtitle is not None and str(args.mkv_subtitle).lower() == "all"
+        files = collect_inputs(args.input, include_translated=remove_all)
+    except FileNotFoundError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if not files:
+        raise RuntimeError("İşlenecek medya dosyası bulunamadı")
+    failures = 0
+    for path in files:
+        try:
+            manage_mkv_action_for_file(args, path)
+            print(f"Tamamlandı: {path}")
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            failures += 1
+            print(f"Hata ({path}): {exc}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 MEDIA_EXTENSIONS = {".3g2", ".3gp", ".aac", ".aiff", ".alac", ".amr", ".ape", ".asf", ".avi", ".f4v", ".flac", ".flv",
@@ -553,13 +623,13 @@ def process_video(source: Path, args: argparse.Namespace, external_subtitle: Pat
     print(f"Tamamlandı: {source.name} → {output}", file=sys.stderr)
 
 
-def collect_inputs(values: list[Path]) -> list[Path]:
+def collect_inputs(values: list[Path], include_translated: bool = False) -> list[Path]:
     found: set[Path] = set()
     for value in values:
         path = value.expanduser().resolve()
         if path.is_dir():
             for candidate in path.rglob("*"):
-                if candidate.is_file() and candidate.suffix.lower() in MEDIA_EXTENSIONS and not candidate.stem.endswith("_tr"):
+                if candidate.is_file() and candidate.suffix.lower() in MEDIA_EXTENSIONS and (include_translated or not candidate.stem.endswith("_tr")):
                     found.add(candidate.resolve())
         elif path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS:
             found.add(path)
@@ -590,10 +660,9 @@ def main() -> int:
     parser.add_argument("-f", "--ffmpeg", dest="ffmpeg_raw", nargs=argparse.REMAINDER, help="FFmpeg ek parametreleri (komut satırının sonunda)")
     parser.add_argument("-p", "--profiles", choices=tuple(PROFILES), default=configured_profile, help=f"İşlem profili (varsayılan: {configured_profile})")
     parser.add_argument("--mkv", action="store_true", help="MKV altyazı yönetimi arayüzünü aç")
-    parser.add_argument("--mkv-action", choices=("list", "extract", "add", "remove", "rename"), help="MKV altyazı işlemi; betiklerde --mkv-file ile kullanın")
-    parser.add_argument("--mkv-file", type=Path, help="--mkv-action için MKV dosyası")
+    parser.add_argument("--mkv-action", choices=("list", "extract", "add", "remove", "rename"), help="MKV altyazı işlemi; hedefleri -i ile verin")
     parser.add_argument("--mkv-stream", type=int, help="MKV içindeki global altyazı akış numarası")
-    parser.add_argument("--mkv-subtitle", type=Path, help="add işlemi için altyazı dosyası")
+    parser.add_argument("--mkv-subtitle", help="add için altyazı dosyası; remove ile all tüm izleri siler")
     parser.add_argument("--mkv-output", type=Path, help="extract işlemi için hedef dosya")
     parser.add_argument("--mkv-title", help="rename işlemi için altyazı adı")
     parser.add_argument("--mkv-language", help="add/rename işlemi için dil kodu")
@@ -602,7 +671,12 @@ def main() -> int:
     parser.add_argument("-l", "--language", help="Kaynak dili (örn. en); varsayılan otomatik algılama")
     parser.add_argument("-m", "--translation-model", type=Path, default=DEFAULT_TRANSLATION_MODEL, help=f"İngilizce-Türkçe OPUS GGUF modeli (varsayılan: {DEFAULT_TRANSLATION_MODEL})")
     parser.add_argument("-s", "--save", type=int, default=3, metavar="PARÇA", help="Çeviri kayıt aralığı (varsayılan: 3)")
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    # Accept the convenient `--mkv-action remove -i . all` form as an alias.
+    if "--mkv-action" in argv and "remove" in argv and argv[-1:] == ["all"] and "--mkv-subtitle" not in argv:
+        argv.pop()
+        argv += ["--mkv-subtitle", "all"]
+    args = parser.parse_args(argv)
 
     if args.configure:
         current = load_profile_config()
@@ -627,14 +701,24 @@ def main() -> int:
         if args.ffmpeg_args and args.ffmpeg_args[0] == "--":
             args.ffmpeg_args = args.ffmpeg_args[1:]
     if args.mkv_action:
-        if args.mkv_file is None:
-            parser.error("--mkv-action için --mkv-file gereklidir")
         try:
             return manage_mkv_action(args)
         except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
             print(f"Hata: {exc}", file=sys.stderr)
             return 1
     if args.mkv:
+        initial_paths = args.input or []
+        if len(initial_paths) == 1 and initial_paths[0].is_file():
+            return manage_mkv(args.ffmpeg_args, initial_paths[0])
+        if initial_paths:
+            try:
+                for path in collect_inputs(initial_paths):
+                    print(f"\n=== {path} ===")
+                    manage_mkv_file(path, args.ffmpeg_args)
+            except (OSError, RuntimeError, subprocess.CalledProcessError, FileNotFoundError) as exc:
+                print(f"Hata: {exc}", file=sys.stderr)
+                return 1
+            return 0
         return manage_mkv(args.ffmpeg_args)
     if not args.input:
         return manage_mkv(args.ffmpeg_args)

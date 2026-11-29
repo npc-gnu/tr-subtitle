@@ -28,5 +28,5 @@ Desktop x86_64 paths are implemented, including CPU compute-type detection and C
 ## CLI capabilities
 
 - Batch video/audio inputs and directories, worker count, exclusions, external/embedded English subtitles, and per-run FFmpeg options.
-- Default interactive MKV subtitle manager and scriptable `--mkv-action` operations.
+- Default interactive MKV subtitle manager and scriptable `--mkv-action` operations. Scriptable actions take one or more files/directories through `-i`; directory inputs recurse over supported media extensions. `--mkv-action remove -i . --mkv-subtitle all` removes every subtitle stream from each matching file (a trailing `all` after `-i` is also accepted). Interactive rename accepts multiple global stream numbers such as `3 4` and asks for metadata for each.
 - Low/mid/high profile selection with `-p`/`--profiles`.
