@@ -6,6 +6,9 @@ model_dir="${HOME}/.local/share/tr-subtitle"
 config_dir="${HOME}/.config/tr-subtitle"
 config_file="${config_dir}/config.json"
 model_file="${model_dir}/opus-mt-tc-big-en-tr-q8_0.gguf"
+high_model_dir="${model_dir}/translategemma-12b-it"
+high_token_file="${script_dir}/hightranslater.env"
+high_repo="google/translategemma-12b-it"
 model_url="https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF/resolve/main/opus-mt-tc-big-en-tr-q8_0.gguf"
 mkdir -p "$model_dir" "$config_dir"
 
@@ -172,6 +175,79 @@ install_opus() {
   mv "${model_file}.part" "$model_file"
 }
 
+load_high_token() {
+  local token="${HF_TOKEN:-${HUGGINGFACE_HUB_TOKEN:-}}"
+  if [[ -z "$token" && -f "$high_token_file" ]]; then
+    token="$(python3 - "$high_token_file" <<'PY'
+import pathlib, sys
+for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    line = line.strip()
+    if line.startswith(("HF_TOKEN=", "HUGGINGFACE_HUB_TOKEN=")):
+        value = line.split("=", 1)[1].strip().strip("\"'")
+        if value:
+            print(value)
+            break
+PY
+)"
+  fi
+  printf '%s' "$token"
+}
+
+install_high_translator() {
+  [[ -s "${high_model_dir}/config.json" ]] && { echo "TranslateGemma high modeli zaten indirilmiş."; return 0; }
+  local token temp_dir
+  token="$(load_high_token)"
+  if "$is_termux"; then
+    echo "TranslateGemma high kurulumu Termux'ta desteklenmiyor; PyTorch/12B çalışma ortamı için Linux masaüstü kullanın." >&2
+    return 1
+  fi
+  python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2' 'torch>=2.6'
+  temp_dir="$(mktemp -d "${high_model_dir}.download.XXXXXX")"
+  echo "TranslateGemma 12B high modeli indiriliyor (büyük indirme; disk alanı ve bellek gerekir)…"
+  if [[ -n "$token" ]] && HF_TOKEN="$token" python3 - "$high_repo" "$temp_dir" <<'PY'
+import os, sys
+from huggingface_hub import snapshot_download
+snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], token=os.environ["HF_TOKEN"])
+PY
+  then
+    mv "$temp_dir" "$high_model_dir"
+    echo "TranslateGemma HF istemcisiyle indirildi."
+    return 0
+  fi
+  echo "HF istemcisiyle indirme başarısız; Git LFS yöntemine geçiliyor…" >&2
+  rm -rf "$temp_dir"
+  temp_dir="$(mktemp -d "${high_model_dir}.download.XXXXXX")"
+  if ! git lfs version >/dev/null 2>&1; then
+    if "$is_termux"; then pkg install -y git-lfs || true
+    elif command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y git-lfs || true
+    fi
+  fi
+  if [[ -n "$token" ]]; then
+    local askpass="${temp_dir}/.askpass"
+    cat > "$askpass" <<'SH'
+#!/bin/sh
+case "$1" in *Username*) printf '%s\n' 'hf-user' ;; *) printf '%s\n' "$HF_TOKEN" ;; esac
+SH
+    chmod 700 "$askpass"
+    if ! HF_TOKEN="$token" GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 \
+      git clone "https://huggingface.co/${high_repo}" "$temp_dir/repo"; then
+      rm -rf "$temp_dir"
+      return 1
+    fi
+    if ! HF_TOKEN="$token" GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$temp_dir/repo" lfs pull; then
+      rm -rf "$temp_dir"
+      return 1
+    fi
+  else
+    GIT_LFS_SKIP_SMUDGE=1 git clone "https://huggingface.co/${high_repo}" "$temp_dir/repo" || { rm -rf "$temp_dir"; return 1; }
+    git -C "$temp_dir/repo" lfs pull || { rm -rf "$temp_dir"; return 1; }
+  fi
+  [[ -s "${temp_dir}/repo/config.json" ]] || { rm -rf "$temp_dir"; echo "Git LFS tamamlandı ancak model dosyaları eksik." >&2; return 1; }
+  mv "${temp_dir}/repo" "$high_model_dir"
+  rm -rf "$temp_dir"
+  echo "TranslateGemma Git LFS ile indirildi."
+}
+
 remove_profile() {
   local selected profile model
   read -r -p "Kaldırılacak profil(ler) [low/mid/high]: " selected
@@ -246,6 +322,7 @@ snapshot_download(repo_id=f"Systran/faster-whisper-{sys.argv[1]}")
 print(f"Whisper {sys.argv[1]} indirildi; yüklenip çalıştırılmadı.")
 PY
     fi
+    install_high_translator
     return
   fi
   if "$is_termux"; then

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`tr-subtitle` transcribes media with faster-whisper, translates English cues to Turkish with OPUS-MT Marian GGUF through CrispASR, and muxes subtitle tracks into Matroska with FFmpeg.
+`tr-subtitle` transcribes media with faster-whisper, translates English cues to Turkish with profile-selected OPUS-MT or TranslateGemma, and muxes subtitle tracks into Matroska with FFmpeg.
 
 ## Supported platforms
 
@@ -16,12 +16,13 @@ Desktop x86_64 paths are implemented, including CPU compute-type detection and C
 ## Runtime and setup
 
 - `manage-ts.sh` is the setup/model manager. With no arguments it opens the interactive menu; it can install selected profiles and remove model caches.
-- Profiles: `low` = Whisper `base`; `mid` = `medium` and is the default; `high` = `large-v3`. All use OPUS-MT until a future high-profile translator is selected.
-- Manager installation downloads `large-v3` without loading it. Selecting `--profiles high` in the app runs it.
+- Profiles: `low` = Whisper `base` + OPUS-MT; `mid` = `medium` + OPUS-MT and is default; `high` = `large-v3` + local TranslateGemma 12B.
+- Manager installation downloads TranslateGemma through HF Hub with Git LFS fallback; `--profiles high` runs both models locally.
 - OPUS GGUF default: `~/.local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf`.
 - User configuration: `~/.config/tr-subtitle/config.json`.
 - Termux replaces PyAV decoding with FFmpeg; desktop Linux uses faster-whisper's normal audio decoder.
 - Whisper chooses int8 if supported by CTranslate2 on the current CPU, otherwise float32.
+- HF token is read from ignored repository-local `hightranslater.env` (`HF_TOKEN=` or `HUGGINGFACE_HUB_TOKEN=`) without printing it.
 - Translation checkpoints are written beside each output every 3 cues by default.
 - Models, caches, virtual environments, build output, and media are not committed.
 

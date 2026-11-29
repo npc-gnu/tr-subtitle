@@ -20,12 +20,12 @@ from pathlib import Path
 
 
 DEFAULT_TRANSLATION_MODEL = Path.home() / ".local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf"
+DEFAULT_HIGH_TRANSLATION_MODEL = Path.home() / ".local/share/tr-subtitle/translategemma-12b-it"
 PROFILE_CONFIG = Path.home() / ".config/tr-subtitle/config.json"
 PROFILES = {
     "low": {"whisper": "base", "translation": "opus"},
     "mid": {"whisper": "medium", "translation": "opus"},
-    # Reserved for a future larger translator; keep the current translator until one is selected.
-    "high": {"whisper": "large-v3", "translation": "opus"},
+    "high": {"whisper": "large-v3", "translation": "translategemma"},
 }
 WHISPER_MODEL_LOAD_LOCK = threading.Lock()
 LANGUAGES = {
@@ -192,6 +192,8 @@ def extract_subtitles(path: Path, stream_index: int | None = None) -> list[dict[
 def translate(segments: list[dict[str, object]], model: Path, source_language: str,
              save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
              translated: list[str] | None = None) -> list[str]:
+    if model.is_dir():
+        return translate_gemma(segments, model, source_language, save_every, checkpoint, checkpoint_data, list(translated or []))
     crispasr = find_crispasr()
     if not crispasr:
         raise RuntimeError("crispasr bulunamadı. ./manage-ts.sh betiğini çalıştırın.")
@@ -214,6 +216,38 @@ def translate(segments: list[dict[str, object]], model: Path, source_language: s
             if not candidates:
                 raise RuntimeError(f"OPUS boş çeviri döndürdü ({index + 1}. parça).")
             translated.append(candidates[-1])
+        checkpoint_data["translated"] = translated
+        atomic_write_json(checkpoint, checkpoint_data)
+        print(f"Çeviri kaydedildi: {len(translated)}/{len(segments)}", file=sys.stderr)
+    return translated
+
+
+def translate_gemma(segments: list[dict[str, object]], model: Path, source_language: str,
+                    save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
+                    translated: list[str]) -> list[str]:
+    if source_language.lower() not in {"english", "en"}:
+        raise RuntimeError("TranslateGemma yüksek profili İngilizce kaynak altyazı için ayarlandı; --language en belirtin.")
+    if not (model / "config.json").is_file():
+        raise RuntimeError(f"TranslateGemma modeli bulunamadı: {model}. ./manage-ts.sh ile high profilini kurun.")
+    try:
+        import torch
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+    except ImportError as exc:
+        raise RuntimeError("TranslateGemma için torch ve transformers eksik; ./manage-ts.sh high profilini tekrar kurun.") from exc
+    processor = AutoProcessor.from_pretrained(model, local_files_only=True)
+    translator = AutoModelForImageTextToText.from_pretrained(model, device_map="auto", torch_dtype="auto", local_files_only=True)
+    for start in range(len(translated), len(segments), save_every):
+        end = min(start + save_every, len(segments))
+        for index in range(start, end):
+            message = [{"role": "user", "content": [{"type": "text", "source_lang_code": "en", "target_lang_code": "tr", "text": str(segments[index]["text"]).strip()}]}]
+            inputs = processor.apply_chat_template(message, add_generation_prompt=True, tokenize=True,
+                                                   return_dict=True, return_tensors="pt").to(translator.device)
+            with torch.inference_mode():
+                output = translator.generate(**inputs, max_new_tokens=256)
+            text = processor.decode(output[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True).strip()
+            if not text:
+                raise RuntimeError(f"TranslateGemma boş çeviri döndürdü ({index + 1}. parça).")
+            translated.append(text)
         checkpoint_data["translated"] = translated
         atomic_write_json(checkpoint, checkpoint_data)
         print(f"Çeviri kaydedildi: {len(translated)}/{len(segments)}", file=sys.stderr)
@@ -648,7 +682,7 @@ def main() -> int:
     configured_ffmpeg = saved_config.get("ffmpeg_args", [])
     if not isinstance(configured_ffmpeg, list) or not all(isinstance(item, str) for item in configured_ffmpeg):
         configured_ffmpeg = []
-    parser = argparse.ArgumentParser(prog="tr-subtitle", description="Yerel Whisper ve OPUS-MT ile video/ses dosyalarına Türkçe altyazı ekler.")
+    parser = argparse.ArgumentParser(prog="tr-subtitle", description="Yerel Whisper ve profil tabanlı çeviriyle video/ses dosyalarına Türkçe altyazı ekler.")
     parser.add_argument("-i", "--input", nargs="+", type=Path, metavar="YOL", help="İşlenecek dosya veya dizin; birden fazla yol verilebilir")
     parser.add_argument("-c", "--copy", nargs="*", type=Path, default=None, metavar="YOL",
                         help="Kaynağı koru; boş bırakılırsa <ad>_tr.mkv oluşturun. Bir hedef dizin veya tek dosya için kaynak ve çıktı yolu verilebilir.")
@@ -669,7 +703,7 @@ def main() -> int:
     parser.add_argument("--configure", action="store_true", help="Profil ve varsayılan FFmpeg parametrelerini kaydet")
     parser.add_argument("-w", "--whisper-model", choices=("tiny", "base", "small", "medium", "large-v3"), default=None, help="Whisper modelini profil varsayılanı dışında seç")
     parser.add_argument("-l", "--language", help="Kaynak dili (örn. en); varsayılan otomatik algılama")
-    parser.add_argument("-m", "--translation-model", type=Path, default=DEFAULT_TRANSLATION_MODEL, help=f"İngilizce-Türkçe OPUS GGUF modeli (varsayılan: {DEFAULT_TRANSLATION_MODEL})")
+    parser.add_argument("-m", "--translation-model", type=Path, default=None, help="Çeviri modelini profil varsayılanı dışında seç")
     parser.add_argument("-s", "--save", type=int, default=3, metavar="PARÇA", help="Çeviri kayıt aralığı (varsayılan: 3)")
     argv = sys.argv[1:]
     # Accept the convenient `--mkv-action remove -i . all` form as an alias.
@@ -725,8 +759,8 @@ def main() -> int:
 
     profile = PROFILES[args.profiles]
     args.whisper_model = args.whisper_model or str(profile["whisper"])
-    if args.translation_model == DEFAULT_TRANSLATION_MODEL and profile["translation"] == "opus":
-        args.translation_model = DEFAULT_TRANSLATION_MODEL
+    if args.translation_model is None:
+        args.translation_model = DEFAULT_HIGH_TRANSLATION_MODEL if profile["translation"] == "translategemma" else DEFAULT_TRANSLATION_MODEL
 
     if args.thread < 1:
         parser.error("--thread en az 1 olmalı")

@@ -55,3 +55,8 @@ __pycache__/
 
 # Locally cloned legacy dependency; setup no longer needs this tree.
 llama.cpp/
+
+# Authentication
+hightranslater.env
+*.env
+*.download/

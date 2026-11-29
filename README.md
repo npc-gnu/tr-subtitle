@@ -1,6 +1,6 @@
 # tr-subtitle
 
-Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çevirir ve iki altyazı izini FFmpeg ile MKV dosyasına ekler. Çeviri için OPUS-MT Marian GGUF ve CrispASR kullanılır. Model dosyaları ilk kurulumda indirilir; medya içeriği çevrimdışı işlenir.
+Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çevirir ve iki altyazı izini FFmpeg ile MKV dosyasına ekler. `low`/`mid` profilleri OPUS-MT, `high` profili yerel TranslateGemma 12B kullanır. Model dosyaları ilk kurulumda indirilir; medya içeriği çevrimdışı işlenir.
 
 ## Desteklenen sistemler
 
@@ -45,9 +45,9 @@ Yönetici eksik Termux paketlerini ve Python bağımlılıklarını kurar, Crisp
 | --- | --- | --- |
 | `low` | `base` | OPUS-MT |
 | `mid` (varsayılan) | `medium` | OPUS-MT |
-| `high` | `large-v3` | OPUS-MT |
+| `high` | `large-v3` | TranslateGemma 12B |
 
-`high` için daha büyük bir çeviri modeli henüz seçilmedi. Yönetici `high` seçildiğinde `large-v3` dosyalarını indirir ama modeli yükleyip çalıştırmaz. Uygulamayı `--profiles high` ile çalıştırmak ise bu modeli kullanır ve daha fazla kaynak gerektirir.
+`high` kurulumu TranslateGemma ve Whisper `large-v3` ağırlıklarını indirir. HF erişimi için Google model koşullarını hesabınızda kabul etmiş olmanız gerekir. Anahtar `hightranslater.env` içindeki `HF_TOKEN=...` veya `HUGGINGFACE_HUB_TOKEN=...` satırından okunur; dosya Git dışında tutulur. İndirme önce HF istemcisiyle, başarısız olursa Git LFS ile denenir. 12B model yüksek RAM/GPU belleği ve disk alanı gerektirebilir.
 
 Varsayılan profili uygulamada anlık olarak değiştirebilirsiniz:
 
@@ -60,7 +60,7 @@ Varsayılan profili uygulamada anlık olarak değiştirebilirsiniz:
 
 ## Çeviri modeli
 
-`Helsinki-NLP/opus-mt-tc-big-en-tr` İngilizceden Türkçeye çeviri için kullanılır; uygulama Q8_0 GGUF sürümünü çalıştırır (yaklaşık 250 MB). Model konuşma geçmişi tutmaz ve altyazı satırlarını ayrı ayrı çevirir. [Kaynak modelin kartı ve lisansı](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-tr); [GGUF deposu](https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF).
+Low/mid profillerinde `Helsinki-NLP/opus-mt-tc-big-en-tr` Q8_0 GGUF sürümüyle (yaklaşık 250 MB), high profilinde `google/translategemma-12b-it` Transformers ile yerelde çalışır. İki akış da altyazı satırlarını ayrı ayrı çevirir. [OPUS model kartı](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-tr), [GGUF deposu](https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF), [TranslateGemma model kartı](https://huggingface.co/google/translategemma-12b-it).
 
 ## Kullanım
 
