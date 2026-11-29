@@ -25,6 +25,8 @@ source .venv/bin/activate
 
 `manage-ts.sh`, Python bağımlılıklarını sanal ortama kurar, CrispASR'ı derleyip `~/.local/bin/crispasr` konumuna yerleştirir ve seçtiğiniz Whisper profillerini hazırlar. Uygulama CrispASR'ı PATH üzerinde ya da bu kurulum konumunda bulur. Yeni terminal açınca da kullanmak için her oturumda sanal ortamı etkinleştirin. Model yönetimi için `curl` veya `wget` gereklidir.
 
+Arch Linux'ta sistem araçlarını `sudo pacman -S python python-pip ffmpeg curl cmake git git-lfs base-devel` ile kurun, ardından yukarıdaki sanal ortam adımlarını uygulayın. High kurulumu CPU PyTorch kullanır; RX 550 resmî ROCm destek listesinde olmadığı için GPU hızlandırması varsayılmaz. 12B model çalışırken yüksek sistem belleği gerektirir.
+
 ## Termux kurulumu
 
 Depoyu Termux'a alıp klasörüne girdikten sonra yöneticiyi çalıştırın:

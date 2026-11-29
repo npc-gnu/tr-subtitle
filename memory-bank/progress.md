@@ -4,6 +4,7 @@
 
 - Replaced the legacy setup script with `manage-ts.sh`, which supports profile installation/removal and persistent profile/FFmpeg settings.
 - Added low/mid/high profiles; `mid`/`medium` is default. High selects local TranslateGemma 12B with HF Hub/Git LFS download fallback; low/mid continue using OPUS-MT.
+- Verified `hightranslater.env` is ignored and untracked without displaying its contents. High setup recognizes common dotenv key formats; model download remains pending on the Arch host.
 - Added interactive and scriptable MKV subtitle management.
 - Fixed `--mkv -i <file>` to open the supplied file directly. Interactive rename now accepts several subtitle stream numbers in one operation. Scriptable MKV actions use repeated/multiple `-i` file or directory inputs instead of `--mkv-file`; `remove` supports `--mkv-subtitle all` (and the shorthand trailing `all`) to remove every subtitle stream recursively from supported media files.
 - Compared low/base and mid/medium on the same short Murder Drones sample. Both completed transcription, translation, and muxing. Used MKV actions to replace the low Turkish subtitle with the mid output.

@@ -23,6 +23,7 @@ Desktop x86_64 paths are implemented, including CPU compute-type detection and C
 - Termux replaces PyAV decoding with FFmpeg; desktop Linux uses faster-whisper's normal audio decoder.
 - Whisper chooses int8 if supported by CTranslate2 on the current CPU, otherwise float32.
 - HF token is read from ignored repository-local `hightranslater.env` (`HF_TOKEN=` or `HUGGINGFACE_HUB_TOKEN=`) without printing it.
+- High installs CPU-only PyTorch. ROCm support for older AMD GPUs such as RX 550 is not assumed; 12B inference needs substantial system memory.
 - Translation checkpoints are written beside each output every 3 cues by default.
 - Models, caches, virtual environments, build output, and media are not committed.
 

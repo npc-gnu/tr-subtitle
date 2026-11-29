@@ -4,5 +4,6 @@
 - Translate one subtitle cue per model request. The local long-input benchmark showed drift/truncation when cues were combined; keep its results under `benchmarks/opus-local/`.
 - Default to the `mid` profile and Whisper `medium`. `low` uses `base` and OPUS-MT; `mid` uses `medium` and OPUS-MT; `high` uses `large-v3` and local TranslateGemma 12B.
 - Download TranslateGemma through HF Hub first and retry through Git LFS if it fails. Read credentials from ignored `hightranslater.env` without displaying them.
+- Install CPU-only PyTorch for high profile; do not assume CUDA or unsupported legacy AMD ROCm hardware.
 - Save translation progress every three cues by default. Preserve cue order/timestamps and replace destination media only after FFmpeg succeeds.
 - Keep generated media, model weights, caches, and temporary benchmark artifacts outside Git.

@@ -255,11 +255,15 @@ PY
   if ! git lfs version >/dev/null 2>&1; then
     if "$is_termux"; then
       pkg install -y git-lfs || { echo "Git LFS kurulamadı; fallback indirme yapılamıyor." >&2; return 1; }
+    elif [[ -f /etc/arch-release ]]; then
+      echo "Git LFS kurulu değil. Arch Linux'ta önce 'sudo pacman -S git-lfs' çalıştırıp high kurulumunu yeniden deneyin." >&2
+      rm -rf "$temp_dir"
+      return 1
     elif command -v apt-get >/dev/null 2>&1; then
-      sudo apt-get install -y git-lfs || { echo "Git LFS kurulamadı; fallback indirme yapılamıyor." >&2; return 1; }
+      sudo apt-get install -y git-lfs || { echo "Git LFS kurulamadı; fallback indirme yapılamıyor." >&2; rm -rf "$temp_dir"; return 1; }
     fi
   fi
-  git lfs version >/dev/null 2>&1 || { echo "Git LFS kurulu değil; fallback indirme yapılamıyor." >&2; return 1; }
+  git lfs version >/dev/null 2>&1 || { echo "Git LFS kurulu değil; fallback indirme yapılamıyor." >&2; rm -rf "$temp_dir"; return 1; }
   if [[ -n "$token" ]]; then
     local askpass="${temp_dir}/.askpass"
     cat > "$askpass" <<'SH'
@@ -284,7 +288,8 @@ SH
   mv "${temp_dir}/repo" "$high_model_dir"
   rm -rf "$temp_dir"
   echo "TranslateGemma Git LFS ile indirildi."
-  python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2' 'torch>=2.6'
+  python3 -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6'
+  python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2'
 }
 
 remove_profile() {
