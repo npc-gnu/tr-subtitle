@@ -201,7 +201,6 @@ install_high_translator() {
     echo "TranslateGemma high kurulumu Termux'ta desteklenmiyor; PyTorch/12B çalışma ortamı için Linux masaüstü kullanın." >&2
     return 1
   fi
-  python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2' 'torch>=2.6'
   temp_dir="$(mktemp -d "${high_model_dir}.download.XXXXXX")"
   echo "TranslateGemma 12B high modeli indiriliyor (büyük indirme; disk alanı ve bellek gerekir)…"
   local hf_pid hf_status previous_size current_size idle_seconds
@@ -238,6 +237,7 @@ PY
   if [[ "$hf_status" == 0 ]]; then
     mv "$temp_dir" "$high_model_dir"
     echo "TranslateGemma HF istemcisiyle indirildi."
+    python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2' 'torch>=2.6'
     return 0
   fi
   echo "HF istemcisiyle indirme başarısız; Git LFS yöntemine geçiliyor…" >&2
@@ -272,6 +272,7 @@ SH
   mv "${temp_dir}/repo" "$high_model_dir"
   rm -rf "$temp_dir"
   echo "TranslateGemma Git LFS ile indirildi."
+  python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2' 'torch>=2.6'
 }
 
 remove_profile() {
