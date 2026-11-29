@@ -372,7 +372,10 @@ fi
 if [[ "${1:-}" == "--install-profile" ]]; then
   profile="${2:-}"
   case "$profile" in low|mid|high) ;; *) echo "Kullanım: $0 --install-profile low|mid|high" >&2; exit 2 ;; esac
-  [[ -s "$model_file" ]] || { echo "OPUS modeli gerekli ama bulunamadı; interaktif kurulumu çalıştırın." >&2; exit 1; }
+  if [[ "$profile" != "high" && ! -s "$model_file" ]]; then
+    echo "OPUS modeli gerekli ama bulunamadı; interaktif kurulumu çalıştırın." >&2
+    exit 1
+  fi
   install_dependencies
   install_profile_model "$profile"
   exit 0
