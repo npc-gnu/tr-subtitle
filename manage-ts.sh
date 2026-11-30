@@ -285,12 +285,14 @@ SH
       rm -rf "$temp_dir"
       return 1
     fi
+    git -C "$temp_dir/repo" lfs install --local
     if ! HF_TOKEN="$token" GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$temp_dir/repo" lfs pull; then
       rm -rf "$temp_dir"
       return 1
     fi
   else
     GIT_LFS_SKIP_SMUDGE=1 git clone "git@hf.co:${high_repo}" "$temp_dir/repo" || { rm -rf "$temp_dir"; return 1; }
+    git -C "$temp_dir/repo" lfs install --local
     git -C "$temp_dir/repo" lfs pull || { rm -rf "$temp_dir"; return 1; }
   fi
   [[ -s "${temp_dir}/repo/config.json" ]] || { rm -rf "$temp_dir"; echo "Git LFS tamamlandı ancak model dosyaları eksik." >&2; return 1; }
