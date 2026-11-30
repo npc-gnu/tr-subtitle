@@ -202,8 +202,17 @@ PY
   printf '%s' "$token"
 }
 
+install_high_runtime() {
+  python3 -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6'
+  python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2'
+}
+
 install_high_translator() {
-  [[ -s "${high_model_dir}/config.json" ]] && { echo "TranslateGemma high modeli zaten indirilmiş."; return 0; }
+  if [[ -s "${high_model_dir}/config.json" ]]; then
+    echo "TranslateGemma high modeli zaten indirilmiş."
+    install_high_runtime
+    return 0
+  fi
   local token temp_dir
   token="$(load_high_token)"
   if "$is_termux"; then
@@ -246,7 +255,7 @@ PY
   if [[ "$hf_status" == 0 ]]; then
     mv "$temp_dir" "$high_model_dir"
     echo "TranslateGemma HF istemcisiyle indirildi."
-    python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2' 'torch>=2.6'
+    install_high_runtime
     return 0
   fi
   echo "HF istemcisiyle indirme başarısız; Git LFS yöntemine geçiliyor…" >&2
@@ -288,8 +297,7 @@ SH
   mv "${temp_dir}/repo" "$high_model_dir"
   rm -rf "$temp_dir"
   echo "TranslateGemma Git LFS ile indirildi."
-  python3 -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6'
-  python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2'
+  install_high_runtime
 }
 
 remove_profile() {
