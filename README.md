@@ -1,6 +1,6 @@
 # tr-subtitle
 
-Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çevirir ve iki altyazı izini FFmpeg ile MKV dosyasına ekler. `low`/`mid` profilleri OPUS-MT, `high` profili yerel TranslateGemma 12B kullanır. Model dosyaları ilk kurulumda indirilir; medya içeriği çevrimdışı işlenir.
+Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çevirir ve iki altyazı izini FFmpeg ile MKV dosyasına ekler. `low`/`mid` profilleri OPUS-MT, `high` profili Ollama üzerinden TranslateGemma 12B Q4_K_M kullanır. Model dosyaları ilk kurulumda indirilir; medya içeriği çevrimdışı işlenir.
 
 ## Desteklenen sistemler
 
@@ -25,7 +25,15 @@ source .venv/bin/activate
 
 `manage-ts.sh`, Python bağımlılıklarını sanal ortama kurar, CrispASR'ı derleyip `~/.local/bin/crispasr` konumuna yerleştirir ve seçtiğiniz Whisper profillerini hazırlar. Uygulama CrispASR'ı PATH üzerinde ya da bu kurulum konumunda bulur. Yeni terminal açınca da kullanmak için her oturumda sanal ortamı etkinleştirin. Model yönetimi için `curl` veya `wget` gereklidir.
 
-Arch Linux'ta sistem araçlarını `sudo pacman -S python python-pip ffmpeg curl cmake git git-lfs base-devel` ile kurun, ardından yukarıdaki sanal ortam adımlarını uygulayın. High kurulumu CPU PyTorch kullanır; RX 550 resmî ROCm destek listesinde olmadığı için GPU hızlandırması varsayılmaz. 12B model çalışırken yüksek sistem belleği gerektirir.
+Arch Linux'ta sistem araçlarını `sudo pacman -S python python-pip ffmpeg curl cmake git git-lfs base-devel ollama ollama-vulkan` ile kurun, ardından yukarıdaki sanal ortam adımlarını uygulayın. High profilin RX 550 dahil Vulkan destekli AMD GPU'larda çalışması için Ollama Vulkan backend'i gerekir. Sistem servisine GPU erişimi vermek için:
+
+```bash
+sudo usermod -aG render ollama
+sudo systemctl enable --now ollama
+sudo systemctl restart ollama
+```
+
+RX 550'ın 4 GB VRAM'i 12B modeli bütünüyle taşımaz; Ollama katmanların bir bölümünü GPU'ya, kalanını sistem belleğine yerleştirir. İşlem GPU destekli karma çalışır. 12B Q4 modeli yaklaşık 8.1 GB'dır ve sistem belleği de gerekir.
 
 ## Termux kurulumu
 
@@ -49,7 +57,7 @@ Yönetici eksik Termux paketlerini ve Python bağımlılıklarını kurar, Crisp
 | `mid` (varsayılan) | `medium` | OPUS-MT |
 | `high` | `large-v3` | TranslateGemma 12B |
 
-`high` kurulumu TranslateGemma ve Whisper `large-v3` ağırlıklarını indirir. HF erişimi için Google model koşullarını hesabınızda kabul etmiş olmanız gerekir. Anahtar `hightranslater.env` içindeki `HF_TOKEN=...` veya `HUGGINGFACE_HUB_TOKEN=...` satırından okunur; dosya Git dışında tutulur. İndirme önce HF istemcisiyle, başarısız olursa Git LFS ile denenir. Betik TranslateGemma shard indeksini ve her ağırlık dosyasının gerçek içerik olduğunu kontrol eder; indirme ya da bağımlılık kurulumu başarısızsa profili kuruldu olarak bildirmez. Whisper `large-v3` önbelleğe indirilir, kurulum doğrulaması için CPU'da model yüklenir; ses çıkarımı çalıştırılmaz. 12B model yüksek RAM/GPU belleği ve disk alanı gerektirebilir.
+`high` kurulumu Ollama'dan `translategemma:12b-it-q4_K_M` modelini ve Whisper `large-v3` ağırlıklarını indirir. Ollama servisi ve Vulkan backend'i önceden çalışıyor olmalıdır. Uygulama her çeviri isteğinde Ollama'nın GPU bellek raporunu kontrol eder; GPU belleği kullanılmıyorsa high işlemini hata ile durdurur, sessizce CPU'da sürdürmez. Model, RX 550 gibi 4 GB ekran kartlarında GPU ve sistem belleğini birlikte kullanır.
 
 Varsayılan profili uygulamada anlık olarak değiştirebilirsiniz:
 
@@ -62,7 +70,7 @@ Varsayılan profili uygulamada anlık olarak değiştirebilirsiniz:
 
 ## Çeviri modeli
 
-Low/mid profillerinde `Helsinki-NLP/opus-mt-tc-big-en-tr` Q8_0 GGUF sürümüyle (yaklaşık 250 MB), high profilinde `google/translategemma-12b-it` Transformers ile yerelde çalışır. İki akış da altyazı satırlarını ayrı ayrı çevirir. [OPUS model kartı](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-tr), [GGUF deposu](https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF), [TranslateGemma model kartı](https://huggingface.co/google/translategemma-12b-it).
+Low/mid profillerinde `Helsinki-NLP/opus-mt-tc-big-en-tr` Q8_0 GGUF sürümüyle (yaklaşık 250 MB), high profilinde Ollama'nın Vulkan destekli GPU arka ucunda TranslateGemma 12B Q4_K_M ile yerelde çalışır. İki akış da altyazı satırlarını ayrı ayrı çevirir. [OPUS model kartı](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-tr), [GGUF deposu](https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF), [TranslateGemma model kartı](https://huggingface.co/google/translategemma-12b-it), [Ollama TranslateGemma](https://ollama.com/library/translategemma).
 
 ## Kullanım
 

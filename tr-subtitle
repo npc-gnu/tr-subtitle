@@ -15,12 +15,15 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import warnings
 from pathlib import Path
 
 
 DEFAULT_TRANSLATION_MODEL = Path.home() / ".local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf"
-DEFAULT_HIGH_TRANSLATION_MODEL = Path.home() / ".local/share/tr-subtitle/translategemma-12b-it"
+DEFAULT_HIGH_TRANSLATION_MODEL = "ollama:translategemma:12b-it-q4_K_M"
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
 PROFILE_CONFIG = Path.home() / ".config/tr-subtitle/config.json"
 PROFILES = {
     "low": {"whisper": "base", "translation": "opus"},
@@ -189,9 +192,13 @@ def extract_subtitles(path: Path, stream_index: int | None = None) -> list[dict[
     return segments
 
 
-def translate(segments: list[dict[str, object]], model: Path, source_language: str,
+def translate(segments: list[dict[str, object]], model: Path | str, source_language: str,
              save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
              translated: list[str] | None = None) -> list[str]:
+    if isinstance(model, str) and model.startswith("ollama:"):
+        return translate_gemma_ollama(segments, model.removeprefix("ollama:"), source_language,
+                                      save_every, checkpoint, checkpoint_data, list(translated or []))
+    model = Path(model)
     if model.is_dir():
         return translate_gemma(segments, model, source_language, save_every, checkpoint, checkpoint_data, list(translated or []))
     crispasr = find_crispasr()
@@ -251,6 +258,68 @@ def translate_gemma(segments: list[dict[str, object]], model: Path, source_langu
         checkpoint_data["translated"] = translated
         atomic_write_json(checkpoint, checkpoint_data)
         print(f"Çeviri kaydedildi: {len(translated)}/{len(segments)}", file=sys.stderr)
+    return translated
+
+
+def ollama_request(endpoint: str, payload: dict[str, object] | None = None) -> dict[str, object]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(f"{OLLAMA_BASE_URL}{endpoint}", data=data,
+                                     headers={"Content-Type": "application/json"} if data else {})
+    try:
+        with urllib.request.urlopen(request, timeout=900) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Ollama GPU servisine ulaşılamadı ({OLLAMA_BASE_URL}): {exc}. "
+                           "Ollama ve Vulkan GPU backend'ini kurup servisi başlatın.") from exc
+
+
+def translate_gemma_ollama(segments: list[dict[str, object]], model: str, source_language: str,
+                           save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
+                           translated: list[str]) -> list[str]:
+    if source_language.lower() not in {"english", "en"}:
+        raise RuntimeError("TranslateGemma high profili İngilizce kaynak için ayarlı; --language en belirtin.")
+    try:
+        installed = ollama_request("/api/tags").get("models", [])
+    except RuntimeError:
+        raise
+    if not any(item.get("name") == model or item.get("model") == model for item in installed if isinstance(item, dict)):
+        raise RuntimeError(f"Ollama modeli bulunamadı: {model}. ./manage-ts.sh --install-profile high çalıştırın.")
+
+    translated = list(translated)
+    for start in range(len(translated), len(segments), save_every):
+        end = min(start + save_every, len(segments))
+        for index in range(start, end):
+            source = str(segments[index]["text"]).strip()
+            prompt = ("You are a professional English (en) to Turkish (tr) translator. Your goal is to accurately "
+                      "convey the meaning and nuances of the original English text while adhering to Turkish grammar, "
+                      "vocabulary, and cultural sensitivities. Produce only the Turkish translation, without any "
+                      "additional explanations or commentary. Please translate the following English text into Turkish:\n\n\n"
+                      f"{source}")
+            result = ollama_request("/api/chat", {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "keep_alive": "5m",
+                "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 256},
+            })
+            message = result.get("message", {})
+            text = str(message.get("content", "")).strip() if isinstance(message, dict) else ""
+            if not text:
+                raise RuntimeError(f"TranslateGemma boş çeviri döndürdü ({index + 1}. parça).")
+            translated.append(text)
+
+            # Ollama's ps endpoint reports actual GPU memory allocation. Do not
+            # silently accept a CPU-only high-profile run.
+            loaded = ollama_request("/api/ps").get("models", [])
+            allocation = next((item for item in loaded if isinstance(item, dict)
+                               and item.get("name") == model), None)
+            if not allocation or int(allocation.get("size_vram", 0)) <= 0:
+                raise RuntimeError("TranslateGemma yanıt verdi ancak Ollama GPU belleği kullanmıyor. "
+                                   "Arch'ta ollama-vulkan paketini kurun, ollama kullanıcısını render grubuna ekleyip "
+                                   "servisi yeniden başlatın; ardından çeviriyi sürdürün.")
+        checkpoint_data["translated"] = translated
+        atomic_write_json(checkpoint, checkpoint_data)
+        print(f"GPU çevirisi kaydedildi: {len(translated)}/{len(segments)}", file=sys.stderr)
     return translated
 
 
@@ -544,8 +613,13 @@ MEDIA_EXTENSIONS = {".3g2", ".3gp", ".aac", ".aiff", ".alac", ".amr", ".ape", ".
 def process_video(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path) -> None:
     checkpoint = output.with_name(output.name + ".tr-subtitle-progress.json")
     stat = source.stat()
-    model_path = args.translation_model.expanduser().resolve()
-    model_stat = model_path.stat() if model_path.is_file() else None
+    model_value = args.translation_model
+    if isinstance(model_value, str) and model_value.startswith("ollama:"):
+        model_path = model_value
+        model_stat = None
+    else:
+        model_path = Path(model_value).expanduser().resolve()
+        model_stat = model_path.stat() if model_path.is_file() else None
     subtitle_stat = external_subtitle.stat() if external_subtitle else None
     identity = {"source": str(source), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
                 "whisper_model": args.whisper_model, "language": args.language,
@@ -703,7 +777,7 @@ def main() -> int:
     parser.add_argument("--configure", action="store_true", help="Profil ve varsayılan FFmpeg parametrelerini kaydet")
     parser.add_argument("-w", "--whisper-model", choices=("tiny", "base", "small", "medium", "large-v3"), default=None, help="Whisper modelini profil varsayılanı dışında seç")
     parser.add_argument("-l", "--language", help="Kaynak dili (örn. en); varsayılan otomatik algılama")
-    parser.add_argument("-m", "--translation-model", type=Path, default=None, help="Çeviri modelini profil varsayılanı dışında seç")
+    parser.add_argument("-m", "--translation-model", default=None, help="Çeviri modelini profil varsayılanı dışında seç")
     parser.add_argument("-s", "--save", type=int, default=3, metavar="PARÇA", help="Çeviri kayıt aralığı (varsayılan: 3)")
     argv = sys.argv[1:]
     # Accept the convenient `--mkv-action remove -i . all` form as an alias.

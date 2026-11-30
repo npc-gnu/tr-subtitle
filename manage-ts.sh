@@ -6,9 +6,7 @@ model_dir="${HOME}/.local/share/tr-subtitle"
 config_dir="${HOME}/.config/tr-subtitle"
 config_file="${config_dir}/config.json"
 model_file="${model_dir}/opus-mt-tc-big-en-tr-q8_0.gguf"
-high_model_dir="${model_dir}/translategemma-12b-it"
-high_token_file="${script_dir}/hightranslater.env"
-high_repo="google/translategemma-12b-it"
+high_ollama_model="translategemma:12b-it-q4_K_M"
 model_url="https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF/resolve/main/opus-mt-tc-big-en-tr-q8_0.gguf"
 mkdir -p "$model_dir" "$config_dir"
 
@@ -175,166 +173,38 @@ install_opus() {
   mv "${model_file}.part" "$model_file"
 }
 
-load_high_token() {
-  local token="${HF_TOKEN:-${HUGGINGFACE_HUB_TOKEN:-}}"
-  if [[ -z "$token" && -f "$high_token_file" ]]; then
-    token="$(python3 - "$high_token_file" <<'PY'
-import pathlib, sys
-for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
-    line = line.strip()
-    if not line or line.startswith("#"):
-        continue
-    if line.startswith("export "):
-        line = line[7:].strip()
-    if "=" in line:
-        name, value = line.split("=", 1)
-        name = name.strip().upper()
-        value = value.strip().strip("\"'")
-        if value and ("TOKEN" in name or "API_KEY" in name or not name):
-            print(value)
-            break
-    elif line:
-        print(line.strip("\"'"))
-        break
-PY
-)"
-  fi
-  printf '%s' "$token"
-}
-
-install_high_runtime() {
-  local python_cmd
-  if "$is_termux"; then python_cmd=python; else python_cmd=python3; fi
-  "$python_cmd" -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6' \
-    || { echo "CPU PyTorch kurulamadı. Python sürümünü ve sanal ortamı kontrol edin." >&2; return 1; }
-  "$python_cmd" -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2' \
-    || { echo "TranslateGemma Python bağımlılıkları kurulamadı." >&2; return 1; }
-  "$python_cmd" -c 'import torch, transformers, accelerate; assert torch.__version__.split("+")[0] >= "2.6"' \
-    || { echo "TranslateGemma çalışma ortamı doğrulanamadı." >&2; return 1; }
-}
-
-validate_high_model() {
-  local path="$1" python_cmd
-  if "$is_termux"; then python_cmd=python; else python_cmd=python3; fi
-  [[ -s "$path/config.json" && -s "$path/model.safetensors.index.json" ]] || return 1
-  "$python_cmd" - "$path" <<'PY'
-import json, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-index = json.loads((root / "model.safetensors.index.json").read_text())
-shards = set(index.get("weight_map", {}).values())
-if not shards:
-    raise SystemExit("Model shard listesi boş")
-for shard in shards:
-    path = root / shard
-    if not path.is_file() or path.stat().st_size < 1024 * 1024:
-        raise SystemExit(f"Model parçası eksik veya LFS pointer: {shard}")
-PY
-}
-
 install_high_translator() {
-  local token temp_dir python_cmd
-  if "$is_termux"; then python_cmd=python; else python_cmd=python3; fi
-  if validate_high_model "$high_model_dir"; then
-    echo "TranslateGemma high modeli zaten indirilmiş ve doğrulandı."
-    install_high_runtime
-    return 0
-  elif [[ -e "$high_model_dir" ]]; then
-    echo "Mevcut TranslateGemma dizini eksik; yeniden indirilecek." >&2
-    rm -rf "$high_model_dir"
-  fi
-  token="$(load_high_token)"
+  local available_mb
   if "$is_termux"; then
-    echo "TranslateGemma high kurulumu Termux'ta desteklenmiyor; PyTorch/12B çalışma ortamı için Linux masaüstü kullanın." >&2
+    echo "TranslateGemma high profili bu aşamada Termux'ta desteklenmiyor; Ollama Vulkan destekli Linux masaüstü gerekir." >&2
     return 1
   fi
-  temp_dir="$(mktemp -d "${high_model_dir}.download.XXXXXX")"
-  echo "TranslateGemma 12B high modeli indiriliyor (büyük indirme; disk alanı ve bellek gerekir)…"
-  local hf_pid hf_status previous_size current_size idle_seconds
-  if [[ -n "$token" ]]; then
-    HF_TOKEN="$token" "$python_cmd" - "$high_repo" "$temp_dir" >"${temp_dir}/.hf-download.log" 2>&1 <<'PY' &
-import os, sys
-from huggingface_hub import snapshot_download
-snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], token=os.environ["HF_TOKEN"])
-PY
-    hf_pid=$!
-    previous_size=-1
-    idle_seconds=0
-    while kill -0 "$hf_pid" 2>/dev/null; do
-      sleep 15
-      current_size="$(du -sb "$temp_dir" 2>/dev/null | awk '{print $1}')"
-      current_size="${current_size:-0}"
-      if [[ "$current_size" != "$previous_size" ]]; then
-        previous_size="$current_size"
-        idle_seconds=0
-      else
-        idle_seconds=$((idle_seconds + 15))
-      fi
-      if (( idle_seconds >= 180 )); then
-        echo "HF aktarımı 3 dakika ilerlemedi; Git LFS yedeğine geçiliyor…" >&2
-        kill "$hf_pid" 2>/dev/null || true
-        break
-      fi
-    done
-    if wait "$hf_pid"; then hf_status=0; else hf_status=$?; fi
-    if (( hf_status != 0 )); then
-      echo "HF indirme hatası; ayrıntılar güvenlik için gösterilmeyen geçici günlükteydi." >&2
-    fi
+  if ! command -v ollama >/dev/null 2>&1; then
+    echo "Ollama bulunamadı. Arch'ta 'sudo pacman -S ollama ollama-vulkan' kurun." >&2
+    return 1
+  fi
+  if [[ -f /etc/arch-release ]] && ! pacman -Q ollama-vulkan >/dev/null 2>&1; then
+    echo "Ollama Vulkan backend'i kurulu değil. Arch'ta 'sudo pacman -S ollama-vulkan' kurup servisi yeniden başlatın." >&2
+    return 1
+  fi
+  if ! python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:11434/api/version", timeout=3)' >/dev/null 2>&1; then
+    echo "Ollama servisi çalışmıyor. Arch'ta 'sudo systemctl enable --now ollama' çalıştırın." >&2
+    return 1
+  fi
+  available_mb="$(df -Pm "$HOME" | awk 'NR == 2 {print $4}')"
+  if [[ ! "$available_mb" =~ ^[0-9]+$ ]] || (( available_mb < 9000 )); then
+    echo "TranslateGemma 12B Q4_K_M indirmesi için en az 9 GB boş disk gerekli (şu an ${available_mb:-?} MB)." >&2
+    return 1
+  fi
+  if ollama show "$high_ollama_model" >/dev/null 2>&1; then
+    echo "Ollama TranslateGemma modeli zaten yüklü."
   else
-    hf_status=1
+    echo "TranslateGemma 12B Q4_K_M modeli Ollama'ya indiriliyor (yaklaşık 8.1 GB)…"
+    ollama pull "$high_ollama_model"
   fi
-  rm -f "${temp_dir}/.hf-download.log"
-  if [[ "$hf_status" == 0 ]]; then
-    if validate_high_model "$temp_dir"; then
-      mv "$temp_dir" "$high_model_dir"
-      echo "TranslateGemma HF istemcisiyle indirildi ve doğrulandı."
-      install_high_runtime
-      return 0
-    fi
-    echo "HF istemcisi tamamlandı ancak model dosyaları doğrulanamadı; Git LFS deneniyor." >&2
-  fi
-  echo "HF istemcisiyle indirme başarısız; Git LFS yöntemine geçiliyor…" >&2
-  rm -rf "$temp_dir"
-  temp_dir="$(mktemp -d "${high_model_dir}.download.XXXXXX")"
-  if ! git lfs version >/dev/null 2>&1; then
-    if "$is_termux"; then
-      pkg install -y git-lfs || { echo "Git LFS kurulamadı; fallback indirme yapılamıyor." >&2; return 1; }
-    elif [[ -f /etc/arch-release ]]; then
-      echo "Git LFS kurulu değil. Arch Linux'ta önce 'sudo pacman -S git-lfs' çalıştırıp high kurulumunu yeniden deneyin." >&2
-      rm -rf "$temp_dir"
-      return 1
-    elif command -v apt-get >/dev/null 2>&1; then
-      sudo apt-get install -y git-lfs || { echo "Git LFS kurulamadı; fallback indirme yapılamıyor." >&2; rm -rf "$temp_dir"; return 1; }
-    fi
-  fi
-  git lfs version >/dev/null 2>&1 || { echo "Git LFS kurulu değil; fallback indirme yapılamıyor." >&2; rm -rf "$temp_dir"; return 1; }
-  if [[ -n "$token" ]]; then
-    local askpass="${temp_dir}/.askpass"
-    cat > "$askpass" <<'SH'
-#!/bin/sh
-case "$1" in *Username*) printf '%s\n' 'hf-user' ;; *) printf '%s\n' "$HF_TOKEN" ;; esac
-SH
-    chmod 700 "$askpass"
-    if ! HF_TOKEN="$token" GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 \
-      git clone "https://huggingface.co/${high_repo}" "$temp_dir/repo"; then
-      rm -rf "$temp_dir"
-      return 1
-    fi
-    git -C "$temp_dir/repo" lfs install --local
-    if ! HF_TOKEN="$token" GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$temp_dir/repo" lfs pull; then
-      rm -rf "$temp_dir"
-      return 1
-    fi
-    rm -f "$askpass"
-  else
-    GIT_LFS_SKIP_SMUDGE=1 git clone "git@hf.co:${high_repo}" "$temp_dir/repo" || { rm -rf "$temp_dir"; return 1; }
-    git -C "$temp_dir/repo" lfs install --local
-    git -C "$temp_dir/repo" lfs pull || { rm -rf "$temp_dir"; return 1; }
-  fi
-  validate_high_model "${temp_dir}/repo" || { rm -rf "$temp_dir"; echo "Git LFS tamamlandı ancak model dosyaları eksik veya LFS pointer olarak kaldı." >&2; return 1; }
-  mv "${temp_dir}/repo" "$high_model_dir"
-  rm -rf "$temp_dir"
-  echo "TranslateGemma Git LFS ile indirildi."
-  install_high_runtime
+  ollama show "$high_ollama_model" >/dev/null \
+    || { echo "Ollama TranslateGemma modelini doğrulayamadı." >&2; return 1; }
+  echo "TranslateGemma Ollama model deposunda doğrulandı; GPU kullanımı ilk çeviride ayrıca denetlenecek."
 }
 
 remove_profile() {
@@ -357,6 +227,10 @@ remove_profile() {
       case "$profile" in low) model=base;; mid) model=medium;; high) model=large-v3;; esac
       rm -rf "${HOME}/.cache/huggingface/hub/models--Systran--faster-whisper-${model}"
     done
+  fi
+  if [[ " $selected " == *" high "* ]] && command -v ollama >/dev/null 2>&1; then
+    read -r -p "TranslateGemma Ollama modelini de kaldır? [e/H] " answer
+    if [[ "$answer" =~ ^[Ee]$ ]]; then ollama rm "$high_ollama_model"; fi
   fi
 }
 
@@ -455,8 +329,8 @@ Kullanım: $0 [--menu | --install-profile low|mid|high | --remove]
 
 Parametresiz çalıştırma veya --menu etkileşimli menüyü açar.
 Menüden profilleri kurabilir, varsayılan profil/FFmpeg ayarlarını değiştirebilir,
-önbellekleri kaldırabilirsiniz. high profili TranslateGemma ve Whisper large-v3
-dosyalarını indirip doğrular; ses çıkarımı/çevirisi çalıştırmaz.
+önbellekleri kaldırabilirsiniz. high profili TranslateGemma Q4_K_M ile Whisper
+large-v3 modellerini kurar; ses çıkarımı/çevirisi çalıştırmaz.
 EOF
   exit 0
 fi
