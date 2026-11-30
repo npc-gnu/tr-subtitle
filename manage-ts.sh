@@ -203,17 +203,45 @@ PY
 }
 
 install_high_runtime() {
-  python3 -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6'
-  python3 -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2'
+  local python_cmd
+  if "$is_termux"; then python_cmd=python; else python_cmd=python3; fi
+  "$python_cmd" -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6' \
+    || { echo "CPU PyTorch kurulamadı. Python sürümünü ve sanal ortamı kontrol edin." >&2; return 1; }
+  "$python_cmd" -m pip install 'transformers>=4.57,<5' 'accelerate>=1.2,<2' \
+    || { echo "TranslateGemma Python bağımlılıkları kurulamadı." >&2; return 1; }
+  "$python_cmd" -c 'import torch, transformers, accelerate; assert torch.__version__.split("+")[0] >= "2.6"' \
+    || { echo "TranslateGemma çalışma ortamı doğrulanamadı." >&2; return 1; }
+}
+
+validate_high_model() {
+  local path="$1" python_cmd
+  if "$is_termux"; then python_cmd=python; else python_cmd=python3; fi
+  [[ -s "$path/config.json" && -s "$path/model.safetensors.index.json" ]] || return 1
+  "$python_cmd" - "$path" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+index = json.loads((root / "model.safetensors.index.json").read_text())
+shards = set(index.get("weight_map", {}).values())
+if not shards:
+    raise SystemExit("Model shard listesi boş")
+for shard in shards:
+    path = root / shard
+    if not path.is_file() or path.stat().st_size < 1024 * 1024:
+        raise SystemExit(f"Model parçası eksik veya LFS pointer: {shard}")
+PY
 }
 
 install_high_translator() {
-  if [[ -s "${high_model_dir}/config.json" ]]; then
-    echo "TranslateGemma high modeli zaten indirilmiş."
+  local token temp_dir python_cmd
+  if "$is_termux"; then python_cmd=python; else python_cmd=python3; fi
+  if validate_high_model "$high_model_dir"; then
+    echo "TranslateGemma high modeli zaten indirilmiş ve doğrulandı."
     install_high_runtime
     return 0
+  elif [[ -e "$high_model_dir" ]]; then
+    echo "Mevcut TranslateGemma dizini eksik; yeniden indirilecek." >&2
+    rm -rf "$high_model_dir"
   fi
-  local token temp_dir
   token="$(load_high_token)"
   if "$is_termux"; then
     echo "TranslateGemma high kurulumu Termux'ta desteklenmiyor; PyTorch/12B çalışma ortamı için Linux masaüstü kullanın." >&2
@@ -223,7 +251,7 @@ install_high_translator() {
   echo "TranslateGemma 12B high modeli indiriliyor (büyük indirme; disk alanı ve bellek gerekir)…"
   local hf_pid hf_status previous_size current_size idle_seconds
   if [[ -n "$token" ]]; then
-    HF_TOKEN="$token" python3 - "$high_repo" "$temp_dir" >"${temp_dir}/.hf-download.log" 2>&1 <<'PY' &
+    HF_TOKEN="$token" "$python_cmd" - "$high_repo" "$temp_dir" >"${temp_dir}/.hf-download.log" 2>&1 <<'PY' &
 import os, sys
 from huggingface_hub import snapshot_download
 snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], token=os.environ["HF_TOKEN"])
@@ -248,15 +276,21 @@ PY
       fi
     done
     if wait "$hf_pid"; then hf_status=0; else hf_status=$?; fi
+    if (( hf_status != 0 )); then
+      echo "HF indirme hatası; ayrıntılar güvenlik için gösterilmeyen geçici günlükteydi." >&2
+    fi
   else
     hf_status=1
   fi
   rm -f "${temp_dir}/.hf-download.log"
   if [[ "$hf_status" == 0 ]]; then
-    mv "$temp_dir" "$high_model_dir"
-    echo "TranslateGemma HF istemcisiyle indirildi."
-    install_high_runtime
-    return 0
+    if validate_high_model "$temp_dir"; then
+      mv "$temp_dir" "$high_model_dir"
+      echo "TranslateGemma HF istemcisiyle indirildi ve doğrulandı."
+      install_high_runtime
+      return 0
+    fi
+    echo "HF istemcisi tamamlandı ancak model dosyaları doğrulanamadı; Git LFS deneniyor." >&2
   fi
   echo "HF istemcisiyle indirme başarısız; Git LFS yöntemine geçiliyor…" >&2
   rm -rf "$temp_dir"
@@ -290,12 +324,13 @@ SH
       rm -rf "$temp_dir"
       return 1
     fi
+    rm -f "$askpass"
   else
     GIT_LFS_SKIP_SMUDGE=1 git clone "git@hf.co:${high_repo}" "$temp_dir/repo" || { rm -rf "$temp_dir"; return 1; }
     git -C "$temp_dir/repo" lfs install --local
     git -C "$temp_dir/repo" lfs pull || { rm -rf "$temp_dir"; return 1; }
   fi
-  [[ -s "${temp_dir}/repo/config.json" ]] || { rm -rf "$temp_dir"; echo "Git LFS tamamlandı ancak model dosyaları eksik." >&2; return 1; }
+  validate_high_model "${temp_dir}/repo" || { rm -rf "$temp_dir"; echo "Git LFS tamamlandı ancak model dosyaları eksik veya LFS pointer olarak kaldı." >&2; return 1; }
   mv "${temp_dir}/repo" "$high_model_dir"
   rm -rf "$temp_dir"
   echo "TranslateGemma Git LFS ile indirildi."
@@ -366,15 +401,23 @@ install_profile_model() {
       python - "$whisper_model" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
-snapshot_download(repo_id=f"Systran/faster-whisper-{sys.argv[1]}")
-print(f"Whisper {sys.argv[1]} indirildi; yüklenip çalıştırılmadı.")
+path = snapshot_download(repo_id=f"Systran/faster-whisper-{sys.argv[1]}")
+from faster_whisper import WhisperModel
+import ctranslate2
+compute = "int8" if "int8" in ctranslate2.get_supported_compute_types("cpu") else "float32"
+WhisperModel(path, device="cpu", compute_type=compute)
+print(f"Whisper {sys.argv[1]} indirildi ve doğrulandı; çıkarım çalıştırılmadı.")
 PY
     else
       python3 - "$whisper_model" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
-snapshot_download(repo_id=f"Systran/faster-whisper-{sys.argv[1]}")
-print(f"Whisper {sys.argv[1]} indirildi; yüklenip çalıştırılmadı.")
+path = snapshot_download(repo_id=f"Systran/faster-whisper-{sys.argv[1]}")
+from faster_whisper import WhisperModel
+import ctranslate2
+compute = "int8" if "int8" in ctranslate2.get_supported_compute_types("cpu") else "float32"
+WhisperModel(path, device="cpu", compute_type=compute)
+print(f"Whisper {sys.argv[1]} indirildi ve doğrulandı; çıkarım çalıştırılmadı.")
 PY
     fi
     return
@@ -412,8 +455,8 @@ Kullanım: $0 [--menu | --install-profile low|mid|high | --remove]
 
 Parametresiz çalıştırma veya --menu etkileşimli menüyü açar.
 Menüden profilleri kurabilir, varsayılan profil/FFmpeg ayarlarını değiştirebilir,
-önbellekleri kaldırabilirsiniz. high profili sadece Whisper large-v3 dosyalarını
-indirir; modeli belleğe yüklemez veya çıkarım çalıştırmaz.
+önbellekleri kaldırabilirsiniz. high profili TranslateGemma ve Whisper large-v3
+dosyalarını indirip doğrular; ses çıkarımı/çevirisi çalıştırmaz.
 EOF
   exit 0
 fi

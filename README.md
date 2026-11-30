@@ -49,7 +49,7 @@ Yönetici eksik Termux paketlerini ve Python bağımlılıklarını kurar, Crisp
 | `mid` (varsayılan) | `medium` | OPUS-MT |
 | `high` | `large-v3` | TranslateGemma 12B |
 
-`high` kurulumu TranslateGemma ve Whisper `large-v3` ağırlıklarını indirir. HF erişimi için Google model koşullarını hesabınızda kabul etmiş olmanız gerekir. Anahtar `hightranslater.env` içindeki `HF_TOKEN=...` veya `HUGGINGFACE_HUB_TOKEN=...` satırından okunur; dosya Git dışında tutulur. İndirme önce HF istemcisiyle, başarısız olursa Git LFS ile denenir. 12B model yüksek RAM/GPU belleği ve disk alanı gerektirebilir.
+`high` kurulumu TranslateGemma ve Whisper `large-v3` ağırlıklarını indirir. HF erişimi için Google model koşullarını hesabınızda kabul etmiş olmanız gerekir. Anahtar `hightranslater.env` içindeki `HF_TOKEN=...` veya `HUGGINGFACE_HUB_TOKEN=...` satırından okunur; dosya Git dışında tutulur. İndirme önce HF istemcisiyle, başarısız olursa Git LFS ile denenir. Betik TranslateGemma shard indeksini ve her ağırlık dosyasının gerçek içerik olduğunu kontrol eder; indirme ya da bağımlılık kurulumu başarısızsa profili kuruldu olarak bildirmez. Whisper `large-v3` önbelleğe indirilir, kurulum doğrulaması için CPU'da model yüklenir; ses çıkarımı çalıştırılmaz. 12B model yüksek RAM/GPU belleği ve disk alanı gerektirebilir.
 
 Varsayılan profili uygulamada anlık olarak değiştirebilirsiniz:
 
