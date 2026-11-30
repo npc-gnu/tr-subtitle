@@ -23,7 +23,7 @@ Desktop x86_64 paths are implemented, including CPU compute-type detection and C
 - Termux replaces PyAV decoding with FFmpeg; desktop Linux uses faster-whisper's normal audio decoder.
 - Whisper chooses int8 if supported by CTranslate2 on the current CPU, otherwise float32.
 - High translation uses the Ollama API at localhost and verifies reported GPU VRAM after generation; it fails rather than silently accepting CPU-only translation.
-- Arch high setup requires `ollama-vulkan` and the Ollama service account in the `render` group. RX 550 is handled through Vulkan rather than assumed ROCm support; its 4 GiB VRAM means Ollama must also use system RAM.
+- Arch high setup requires `ollama-vulkan` and the Ollama service account in the `render` group. RX 550 is handled through Vulkan rather than assumed ROCm support; its 4 GiB VRAM means Ollama must also use system RAM. Whisper transcription remains on faster-whisper/CTranslate2 CPU; Vulkan accelerates TranslateGemma only.
 - Translation checkpoints are written beside each output every 3 cues by default.
 - Models, caches, virtual environments, build output, and media are not committed.
 

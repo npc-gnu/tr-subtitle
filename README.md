@@ -57,7 +57,7 @@ Yönetici eksik Termux paketlerini ve Python bağımlılıklarını kurar, Crisp
 | `mid` (varsayılan) | `medium` | OPUS-MT |
 | `high` | `large-v3` | TranslateGemma 12B |
 
-`high` kurulumu Ollama'dan `translategemma:12b-it-q4_K_M` modelini ve Whisper `large-v3` ağırlıklarını indirir. Ollama servisi ve Vulkan backend'i önceden çalışıyor olmalıdır. Uygulama her çeviri isteğinde Ollama'nın GPU bellek raporunu kontrol eder; GPU belleği kullanılmıyorsa high işlemini hata ile durdurur, sessizce CPU'da sürdürmez. Model, RX 550 gibi 4 GB ekran kartlarında GPU ve sistem belleğini birlikte kullanır.
+`high` kurulumu Ollama'dan `translategemma:12b-it-q4_K_M` modelini ve Whisper `large-v3` ağırlıklarını indirir. Ollama servisi ve Vulkan backend'i önceden çalışıyor olmalıdır. Uygulama her çeviri isteğinde Ollama'nın GPU bellek raporunu kontrol eder; GPU belleği kullanılmıyorsa high işlemini hata ile durdurur, sessizce CPU'da sürdürmez. TranslateGemma, RX 550 gibi 4 GB ekran kartlarında GPU ve sistem belleğini birlikte kullanır. Whisper `large-v3` transkripsiyonu faster-whisper/CTranslate2 üzerinden CPU'da çalışır; RX 550 için bu projede Vulkan Whisper arka ucu yoktur.
 
 Varsayılan profili uygulamada anlık olarak değiştirebilirsiniz:
 
