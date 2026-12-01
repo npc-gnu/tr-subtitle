@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`tr-subtitle` transcribes media with faster-whisper, translates English cues to Turkish with profile-selected OPUS-MT or TranslateGemma, and muxes subtitle tracks into Matroska with FFmpeg.
+`tr-subtitle` transcribes media with Whisper, translates English cues to Turkish with profile-selected OPUS-MT or TranslateGemma, and muxes subtitle tracks into Matroska with FFmpeg.
 
 ## Supported platforms
 
@@ -16,14 +16,14 @@ Desktop x86_64 paths are implemented, including CPU compute-type detection and C
 ## Runtime and setup
 
 - `manage-ts.sh` is the setup/model manager. With no arguments it opens the interactive menu; it can install selected profiles and remove model caches.
-- Profiles: `low` = Whisper `base` + OPUS-MT; `mid` = `medium` + OPUS-MT and is default; `high` = `large-v3` + TranslateGemma 12B Q4_K_M through Ollama.
-- Manager installs TranslateGemma Q4_K_M through Ollama; the Ollama Vulkan backend offloads layers to AMD GPUs, while `--profiles high` uses Whisper `large-v3` and the translation model locally.
+- Profiles: `low` = Whisper `base` + OPUS-MT; `mid` = `medium` + OPUS-MT and is default; `high` = Whisper `large-v3` Q5_0 through whisper.cpp Vulkan + TranslateGemma 12B Q4_K_M through Ollama Vulkan.
+- Manager installs TranslateGemma Q4_K_M through Ollama and builds whisper.cpp with Vulkan plus the large-v3 Q5_0 model; high uses both locally and unloads Ollama before Whisper takes GPU memory. Runtime checks require Vulkan to start successfully for both high-profile models, preventing silent CPU fallback.
 - OPUS GGUF default: `~/.local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf`.
 - User configuration: `~/.config/tr-subtitle/config.json`.
 - Termux replaces PyAV decoding with FFmpeg; desktop Linux uses faster-whisper's normal audio decoder.
 - Whisper chooses int8 if supported by CTranslate2 on the current CPU, otherwise float32.
 - High translation uses the Ollama API at localhost and verifies reported GPU VRAM after generation; it fails rather than silently accepting CPU-only translation.
-- Arch high setup requires `ollama-vulkan` and the Ollama service account in the `render` group. RX 550 is handled through Vulkan rather than assumed ROCm support; its 4 GiB VRAM means Ollama must also use system RAM. Whisper transcription remains on faster-whisper/CTranslate2 CPU; Vulkan accelerates TranslateGemma only.
+- Arch high setup requires `ollama-vulkan` and the Ollama service account in the `render` group. RX 550 is handled through Vulkan rather than assumed ROCm support; its 4 GiB VRAM means Ollama must also use system RAM. High Whisper transcription uses whisper.cpp Vulkan; low/mid continue using faster-whisper/CTranslate2 CPU.
 - Translation checkpoints are written beside each output every 3 cues by default.
 - Models, caches, virtual environments, build output, and media are not committed.
 

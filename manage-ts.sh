@@ -7,6 +7,11 @@ config_dir="${HOME}/.config/tr-subtitle"
 config_file="${config_dir}/config.json"
 model_file="${model_dir}/opus-mt-tc-big-en-tr-q8_0.gguf"
 high_ollama_model="translategemma:12b-it-q4_K_M"
+whisper_cpp_source="${model_dir}/whisper.cpp"
+whisper_cpp_bin="${whisper_cpp_source}/build/bin/whisper-cli"
+whisper_cpp_model="${model_dir}/ggml-large-v3-q5_0.bin"
+whisper_cpp_model_url="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin"
+whisper_cpp_model_sha1="e6e2ed78495d403bef4b7cff42ef4aaadcfea8de"
 model_url="https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF/resolve/main/opus-mt-tc-big-en-tr-q8_0.gguf"
 mkdir -p "$model_dir" "$config_dir"
 
@@ -207,6 +212,42 @@ install_high_translator() {
   echo "TranslateGemma Ollama model deposunda doğrulandı; GPU kullanımı ilk çeviride ayrıca denetlenecek."
 }
 
+install_high_whisper_vulkan() {
+  local available_mb
+  if "$is_termux"; then
+    echo "Whisper Vulkan high profili Termux'ta desteklenmiyor; Linux masaüstü gerekir." >&2
+    return 1
+  fi
+  for tool in git cmake glslc curl sha1sum; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "Whisper Vulkan derlemesi için '$tool' gerekli." >&2; return 1; }
+  done
+  available_mb="$(df -Pm "$model_dir" | awk 'NR == 2 {print $4}')"
+  if [[ ! "$available_mb" =~ ^[0-9]+$ ]] || (( available_mb < 1800 )); then
+    echo "Whisper large-v3 Q5_0 için en az 1.8 GB boş alan gerekli (şu an ${available_mb:-?} MB)." >&2
+    return 1
+  fi
+  if [[ ! -f "${whisper_cpp_source}/CMakeLists.txt" ]]; then
+    rm -rf "$whisper_cpp_source"
+    git clone --depth 1 --recurse-submodules --shallow-submodules \
+      https://github.com/ggml-org/whisper.cpp.git "$whisper_cpp_source"
+  else
+    git -C "$whisper_cpp_source" submodule update --init --recursive --depth 1
+  fi
+  cmake -S "$whisper_cpp_source" -B "${whisper_cpp_source}/build" \
+    -DGGML_VULKAN=1 -DCMAKE_BUILD_TYPE=Release
+  cmake --build "${whisper_cpp_source}/build" --config Release \
+    --parallel "$(nproc 2>/dev/null || echo 2)" --target whisper-cli
+  [[ -x "$whisper_cpp_bin" ]] || { echo "Whisper Vulkan çalıştırıcısı derlenemedi." >&2; return 1; }
+  if [[ ! -s "$whisper_cpp_model" ]] || [[ "$(sha1sum "$whisper_cpp_model" | awk '{print $1}')" != "$whisper_cpp_model_sha1" ]]; then
+    echo "Whisper large-v3 Q5_0 modeli indiriliyor (yaklaşık 1.1 GB)…"
+    curl -fL -C - --retry 3 --connect-timeout 30 "$whisper_cpp_model_url" -o "${whisper_cpp_model}.part"
+    printf '%s  %s\n' "$whisper_cpp_model_sha1" "${whisper_cpp_model}.part" | sha1sum -c - \
+      || { rm -f "${whisper_cpp_model}.part"; echo "Whisper Q5_0 model özeti doğrulanamadı." >&2; return 1; }
+    mv "${whisper_cpp_model}.part" "$whisper_cpp_model"
+  fi
+  echo "Whisper large-v3 Q5_0 ve Vulkan çalıştırıcısı doğrulandı."
+}
+
 remove_profile() {
   local selected profile model
   read -r -p "Kaldırılacak profil(ler) [low/mid/high]: " selected
@@ -227,6 +268,10 @@ remove_profile() {
       case "$profile" in low) model=base;; mid) model=medium;; high) model=large-v3;; esac
       rm -rf "${HOME}/.cache/huggingface/hub/models--Systran--faster-whisper-${model}"
     done
+  fi
+  if [[ " $selected " == *" high "* ]]; then
+    read -r -p "Whisper Vulkan large-v3 Q5_0 modelini ve derlemesini de kaldır? [e/H] " answer
+    if [[ "$answer" =~ ^[Ee]$ ]]; then rm -rf "$whisper_cpp_source" "$whisper_cpp_model"; fi
   fi
   if [[ " $selected " == *" high "* ]] && command -v ollama >/dev/null 2>&1; then
     read -r -p "TranslateGemma Ollama modelini de kaldır? [e/H] " answer
@@ -271,29 +316,7 @@ install_profile_model() {
   echo "Profil $profile için Whisper $whisper_model hazırlanıyor…"
   if [[ "$profile" == "high" ]]; then
     install_high_translator
-    if "$is_termux"; then
-      python - "$whisper_model" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
-path = snapshot_download(repo_id=f"Systran/faster-whisper-{sys.argv[1]}")
-from faster_whisper import WhisperModel
-import ctranslate2
-compute = "int8" if "int8" in ctranslate2.get_supported_compute_types("cpu") else "float32"
-WhisperModel(path, device="cpu", compute_type=compute)
-print(f"Whisper {sys.argv[1]} indirildi ve doğrulandı; çıkarım çalıştırılmadı.")
-PY
-    else
-      python3 - "$whisper_model" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
-path = snapshot_download(repo_id=f"Systran/faster-whisper-{sys.argv[1]}")
-from faster_whisper import WhisperModel
-import ctranslate2
-compute = "int8" if "int8" in ctranslate2.get_supported_compute_types("cpu") else "float32"
-WhisperModel(path, device="cpu", compute_type=compute)
-print(f"Whisper {sys.argv[1]} indirildi ve doğrulandı; çıkarım çalıştırılmadı.")
-PY
-    fi
+    install_high_whisper_vulkan
     return
   fi
   if "$is_termux"; then
@@ -329,8 +352,8 @@ Kullanım: $0 [--menu | --install-profile low|mid|high | --remove]
 
 Parametresiz çalıştırma veya --menu etkileşimli menüyü açar.
 Menüden profilleri kurabilir, varsayılan profil/FFmpeg ayarlarını değiştirebilir,
-önbellekleri kaldırabilirsiniz. high profili TranslateGemma Q4_K_M ile Whisper
-large-v3 modellerini kurar; ses çıkarımı/çevirisi çalıştırmaz.
+önbellekleri kaldırabilirsiniz. high profili Ollama TranslateGemma Q4_K_M ile
+Vulkan destekli whisper.cpp large-v3 Q5_0 modellerini kurar.
 EOF
   exit 0
 fi
@@ -364,30 +387,7 @@ fi
 install_dependencies
 while IFS= read -r profile; do
   [[ -n "$profile" ]] || continue
-  case "$profile" in
-    low) whisper_model=base ;;
-    mid) whisper_model=medium ;;
-    high) whisper_model=large-v3 ;;
-  esac
-  echo "Profil $profile için Whisper $whisper_model hazırlanıyor…"
-  if "$is_termux"; then
-    python - "$whisper_model" <<'PY'
-import sys, types
-sys.modules.setdefault("av", types.ModuleType("av"))
-import ctranslate2
-from faster_whisper import WhisperModel
-compute = "int8" if "int8" in ctranslate2.get_supported_compute_types("cpu") else "float32"
-WhisperModel(sys.argv[1], device="cpu", compute_type=compute)
-print(f"Whisper {sys.argv[1]} hazır ({compute}).")
-PY
-  else
-    python3 - "$whisper_model" <<'PY'
-import sys
-from faster_whisper import WhisperModel
-WhisperModel(sys.argv[1], device="cpu", compute_type="int8")
-print(f"Whisper {sys.argv[1]} hazır.")
-PY
-  fi
+  install_profile_model "$profile"
 done <<< "$selected_profiles"
 install_opus
 echo "Kurulum tamamlandı. Varsayılan profil: $(get_profile)."

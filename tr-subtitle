@@ -23,6 +23,8 @@ from pathlib import Path
 
 DEFAULT_TRANSLATION_MODEL = Path.home() / ".local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf"
 DEFAULT_HIGH_TRANSLATION_MODEL = "ollama:translategemma:12b-it-q4_K_M"
+DEFAULT_WHISPER_CPP_MODEL = Path.home() / ".local/share/tr-subtitle/ggml-large-v3-q5_0.bin"
+WHISPER_CPP_BINARY = Path.home() / ".local/share/tr-subtitle/whisper.cpp/build/bin/whisper-cli"
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
 PROFILE_CONFIG = Path.home() / ".config/tr-subtitle/config.json"
 PROFILES = {
@@ -31,6 +33,7 @@ PROFILES = {
     "high": {"whisper": "large-v3", "translation": "translategemma"},
 }
 WHISPER_MODEL_LOAD_LOCK = threading.Lock()
+HIGH_GPU_LOCK = threading.RLock()
 LANGUAGES = {
     "ar": ("Arabic", "ara"), "de": ("German", "deu"), "en": ("English", "eng"),
     "es": ("Spanish", "spa"), "fr": ("French", "fra"), "hi": ("Hindi", "hin"),
@@ -92,6 +95,52 @@ def load_whisper_model(model_name: str):
     # concurrent constructors can race while preparing the same cached model.
     with WHISPER_MODEL_LOAD_LOCK:
         return WhisperModel(model_name, device="cpu", compute_type=compute_type)
+
+
+def transcribe_whisper_vulkan(source: Path, language: str | None) -> tuple[list[dict[str, object]], str]:
+    """Transcribe high-profile media with whisper.cpp's Vulkan backend."""
+    with HIGH_GPU_LOCK:
+        return _transcribe_whisper_vulkan_locked(source, language)
+
+
+def _transcribe_whisper_vulkan_locked(source: Path, language: str | None) -> tuple[list[dict[str, object]], str]:
+    if not WHISPER_CPP_BINARY.is_file() or not DEFAULT_WHISPER_CPP_MODEL.is_file():
+        raise RuntimeError("Whisper Vulkan large-v3 modeli/çalıştırıcısı eksik; ./manage-ts.sh high profilini yeniden kurun.")
+    # Free VRAM held by translation from a prior input before loading Whisper.
+    subprocess.run(["ollama", "stop", "translategemma:12b-it-q4_K_M"],
+                   capture_output=True, text=True, timeout=60, check=False)
+    with tempfile.TemporaryDirectory(prefix="tr-subtitle-whisper-vulkan-") as directory:
+        work = Path(directory)
+        audio = work / "audio.wav"
+        srt_base = work / "transcription"
+        extraction = subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if extraction.returncode:
+            raise RuntimeError(f"FFmpeg ses çözümlenemedi: {extraction.stderr[-1200:]}")
+        command = [str(WHISPER_CPP_BINARY), "-m", str(DEFAULT_WHISPER_CPP_MODEL), "-f", str(audio),
+                   "-l", language.split("-")[0] if language else "en", "-t", "4", "-sns", "-osrt", "-of", str(srt_base)]
+        print(f"{source.name}: Whisper large-v3 Q5_0 Vulkan GPU üzerinde çalışıyor…", file=sys.stderr)
+        started = time.monotonic()
+        completed = subprocess.run(command, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace")
+        output_log = completed.stderr + "\n" + completed.stdout
+        if completed.returncode:
+            detail = output_log.strip()
+            raise RuntimeError(f"Whisper Vulkan başarısız oldu: {detail[-1800:]}")
+        if "using Vulkan backend" not in output_log:
+            raise RuntimeError("whisper.cpp çalıştı ancak Vulkan GPU backend'ini başlatmadı; CPU'ya sessiz geçiş engellendi. "
+                               f"Ayrıntı: {output_log[-1200:]}")
+        srt_path = srt_base.with_suffix(".srt")
+        if not srt_path.is_file():
+            raise RuntimeError("Whisper Vulkan SRT çıktısı üretmedi.")
+        segments = parse_srt(srt_path.read_text(encoding="utf-8-sig"))
+        if not segments:
+            raise RuntimeError(f"{source.name}: Whisper Vulkan konuşma içeren altyazı bulamadı.")
+        print(f"{source.name}: Whisper Vulkan {len(segments)} parça işledi ({int(time.monotonic() - started)} sn).",
+              file=sys.stderr)
+        return segments, language.split("-")[0] if language else "en"
 
 
 def srt_time(seconds: float) -> str:
@@ -276,6 +325,14 @@ def ollama_request(endpoint: str, payload: dict[str, object] | None = None) -> d
 def translate_gemma_ollama(segments: list[dict[str, object]], model: str, source_language: str,
                            save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
                            translated: list[str]) -> list[str]:
+    with HIGH_GPU_LOCK:
+        return _translate_gemma_ollama_locked(segments, model, source_language, save_every,
+                                              checkpoint, checkpoint_data, translated)
+
+
+def _translate_gemma_ollama_locked(segments: list[dict[str, object]], model: str, source_language: str,
+                                   save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
+                                   translated: list[str]) -> list[str]:
     if source_language.lower() not in {"english", "en"}:
         raise RuntimeError("TranslateGemma high profili İngilizce kaynak için ayarlı; --language en belirtin.")
     try:
@@ -620,9 +677,12 @@ def process_video(source: Path, args: argparse.Namespace, external_subtitle: Pat
     else:
         model_path = Path(model_value).expanduser().resolve()
         model_stat = model_path.stat() if model_path.is_file() else None
+    whisper_backend = ("whisper.cpp-vulkan-q5_0" if args.profiles == "high" and args.whisper_model == "large-v3"
+                      else "faster-whisper-cpu")
     subtitle_stat = external_subtitle.stat() if external_subtitle else None
     identity = {"source": str(source), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
                 "whisper_model": args.whisper_model, "language": args.language,
+                "whisper_backend": whisper_backend,
                 "english_subtitle": str(external_subtitle) if external_subtitle else ("embedded" if args.english_exists is not None else None),
                 "subtitle_size": subtitle_stat.st_size if subtitle_stat else None,
                 "subtitle_mtime_ns": subtitle_stat.st_mtime_ns if subtitle_stat else None,
@@ -670,36 +730,40 @@ def process_video(source: Path, args: argparse.Namespace, external_subtitle: Pat
             pass
 
     if not segments:
-        try:
-            whisper = load_whisper_model(args.whisper_model)
-        except ImportError as exc:
-            raise RuntimeError("Whisper bağımlılıkları eksik; README.md kurulum adımlarını izleyin.") from exc
-        print(f"{source.name}: Whisper {args.whisper_model} çalışıyor…", file=sys.stderr)
-        beam_size = 1 if sys.platform == "android" else 3
-        segments_iter, info = whisper.transcribe(str(source), language=args.language, vad_filter=True, beam_size=beam_size)
-        progress_done = threading.Event()
-        progress_shown = threading.Event()
-        processing_started = time.monotonic()
+        if whisper_backend == "whisper.cpp-vulkan-q5_0":
+            segments, whisper_detected_language = transcribe_whisper_vulkan(source, args.language)
+        else:
+            try:
+                whisper = load_whisper_model(args.whisper_model)
+            except ImportError as exc:
+                raise RuntimeError("Whisper bağımlılıkları eksik; README.md kurulum adımlarını izleyin.") from exc
+            print(f"{source.name}: Whisper {args.whisper_model} çalışıyor…", file=sys.stderr)
+            beam_size = 1 if sys.platform == "android" else 3
+            segments_iter, info = whisper.transcribe(str(source), language=args.language, vad_filter=True, beam_size=beam_size)
+            progress_done = threading.Event()
+            progress_shown = threading.Event()
+            processing_started = time.monotonic()
 
-        def show_whisper_progress() -> None:
-            while not progress_done.wait(15):
-                elapsed = int(time.monotonic() - processing_started)
-                print(f"{source.name}: Whisper {len(segments)} parça işledi; {elapsed} saniye geçti.", file=sys.stderr, flush=True)
-                progress_shown.set()
+            def show_whisper_progress() -> None:
+                while not progress_done.wait(15):
+                    elapsed = int(time.monotonic() - processing_started)
+                    print(f"{source.name}: Whisper {len(segments)} parça işledi; {elapsed} saniye geçti.", file=sys.stderr, flush=True)
+                    progress_shown.set()
 
-        progress_thread = threading.Thread(target=show_whisper_progress, daemon=True)
-        progress_thread.start()
-        try:
-            for item in segments_iter:
-                segments.append({"start": item.start, "end": item.end, "text": item.text.strip()})
-        finally:
-            progress_done.set()
-            progress_thread.join()
-            if progress_shown.is_set():
-                print(file=sys.stderr)
+            progress_thread = threading.Thread(target=show_whisper_progress, daemon=True)
+            progress_thread.start()
+            try:
+                for item in segments_iter:
+                    segments.append({"start": item.start, "end": item.end, "text": item.text.strip()})
+            finally:
+                progress_done.set()
+                progress_thread.join()
+                if progress_shown.is_set():
+                    print(file=sys.stderr)
+            whisper_detected_language = info.language
     if not segments:
         raise RuntimeError(f"{source.name}: Whisper konuşma içeren altyazı parçası bulamadı.")
-    detected_language = "en" if provided_subtitle is not None else (args.language or (info.language if 'info' in locals() else str(checkpoint_data.get("detected_language", "en"))))
+    detected_language = "en" if provided_subtitle is not None else (args.language or str(locals().get("whisper_detected_language", checkpoint_data.get("detected_language", "en"))))
     language_code = detected_language.split("-")[0].lower()
     language_name, language_iso = LANGUAGES.get(language_code, (language_code, language_code))
     print(f"{source.name}: {language_name}; {len(segments)} parça.", file=sys.stderr)
