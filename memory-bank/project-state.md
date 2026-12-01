@@ -11,13 +11,14 @@
 - Termux / Android ARM64
 - Windows is not currently supported by the Bash setup manager.
 
-Desktop x86_64 paths are implemented, including CPU compute-type detection and CrispASR installation under `~/.local/bin`. A full desktop media run is still pending; the user plans to perform that test on their PC.
+Desktop x86_64 paths are implemented, including CPU compute-type detection and CrispASR installation under `~/.local/bin`. On the Arch RX 550 system, high-profile Whisper Vulkan and TranslateGemma Ollama Vulkan inference have both completed successfully.
 
 ## Runtime and setup
 
 - `manage-ts.sh` is the setup/model manager. With no arguments it opens the interactive menu; it can install selected profiles and remove model caches.
 - Profiles: `low` = Whisper `base` + OPUS-MT; `mid` = `medium` + OPUS-MT and is default; `high` = Whisper `large-v3` Q5_0 through whisper.cpp Vulkan + TranslateGemma 12B Q4_K_M through Ollama Vulkan.
 - Manager installs TranslateGemma Q4_K_M through Ollama and builds whisper.cpp with Vulkan plus the large-v3 Q5_0 model; high uses both locally and unloads Ollama before Whisper takes GPU memory. Runtime checks require Vulkan to start successfully for both high-profile models, preventing silent CPU fallback.
+- High uses only Ollama's `translategemma:12b-it-q4_K_M`; the gated Hugging Face TranslateGemma safetensors are not needed at runtime. The old faster-whisper large-v3 download is incomplete and unused by high.
 - OPUS GGUF default: `~/.local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf`.
 - User configuration: `~/.config/tr-subtitle/config.json`.
 - Termux replaces PyAV decoding with FFmpeg; desktop Linux uses faster-whisper's normal audio decoder.

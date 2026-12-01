@@ -1,6 +1,6 @@
 # tr-subtitle
 
-Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çevirir ve iki altyazı izini FFmpeg ile MKV dosyasına ekler. `low`/`mid` profilleri OPUS-MT, `high` profili Ollama üzerinden TranslateGemma 12B Q4_K_M kullanır. Model dosyaları ilk kurulumda indirilir; medya içeriği çevrimdışı işlenir.
+Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çevirir ve iki altyazı izini FFmpeg ile MKV dosyasına ekler. `low`/`mid` profilleri OPUS-MT, `high` profili whisper.cpp Vulkan ile Whisper large-v3 Q5_0 ve Ollama üzerinden TranslateGemma 12B Q4_K_M kullanır. Model dosyaları ilk kurulumda indirilir; medya içeriği çevrimdışı işlenir.
 
 ## Desteklenen sistemler
 
@@ -8,7 +8,7 @@ Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çeviri
 - Linux ARM64
 - Termux / Android ARM64
 
-Windows için kurulum betiği sağlanmıyor. Bu değişikliklerle x86_64 masaüstü kurulum yolu eklendi; bu ortamda gerçek x86_64 medya testi yapılmadı.
+Windows için kurulum betiği sağlanmıyor. Linux x86_64 high profili RX 550 üzerinde Whisper ve TranslateGemma GPU çalıştırmasıyla doğrulandı; düşük ve orta profiller CPU tabanlı faster-whisper kullanır.
 
 ## Linux masaüstü kurulumu
 
@@ -23,7 +23,7 @@ source .venv/bin/activate
 ./manage-ts.sh
 ```
 
-`manage-ts.sh`, Python bağımlılıklarını sanal ortama kurar, CrispASR'ı derleyip `~/.local/bin/crispasr` konumuna yerleştirir ve seçtiğiniz Whisper profillerini hazırlar. Uygulama CrispASR'ı PATH üzerinde ya da bu kurulum konumunda bulur. Yeni terminal açınca da kullanmak için her oturumda sanal ortamı etkinleştirin. Model yönetimi için `curl` veya `wget` gereklidir.
+`manage-ts.sh`, Python bağımlılıklarını sanal ortama kurar, CrispASR'ı derleyip `~/.local/bin/crispasr` konumuna yerleştirir ve seçtiğiniz Whisper profillerini hazırlar. High profili Ollama Vulkan TranslateGemma Q4_K_M modelini indirir, whisper.cpp'yi Vulkan ile derler ve large-v3 Q5_0 modelini kurar. TranslateGemma'nın gated Hugging Face safetensors kopyası high çalışma zamanı için gerekli değildir; kullanılmayan yerel kopya kaldırılabilir. Uygulama CrispASR'ı PATH üzerinde ya da bu kurulum konumunda bulur. Yeni terminal açınca da kullanmak için her oturumda sanal ortamı etkinleştirin. Model yönetimi için `curl` veya `wget` gereklidir.
 
 Arch Linux'ta sistem araçlarını `sudo pacman -S python python-pip ffmpeg curl cmake git git-lfs base-devel ollama ollama-vulkan` ile kurun, ardından yukarıdaki sanal ortam adımlarını uygulayın. High profilin RX 550 dahil Vulkan destekli AMD GPU'larda çalışması için Ollama ve whisper.cpp Vulkan backend'leri gerekir. Sistem servisine GPU erişimi vermek için:
 
@@ -114,4 +114,4 @@ bash -n manage-ts.sh
 ./tr-subtitle --help
 ```
 
-Gerçek medya işleme için `ffmpeg`, `ffprobe`, faster-whisper, CrispASR ve OPUS GGUF gerekir. Modelleri, sanal ortamları ve medya/test çıktılarını Git'e eklemeyin. Masaüstü x86_64 üzerinde medya testi henüz yapılmadı.
+Gerçek medya işleme için `ffmpeg`, `ffprobe`, faster-whisper (low/mid), CrispASR ve OPUS GGUF gerekir. High profil ayrıca Ollama Vulkan, Ollama TranslateGemma Q4_K_M ve whisper.cpp Vulkan large-v3 Q5_0 dosyalarını kullanır. Arch Linux x86_64 + RX 550 üzerinde high modellerinin GPU çalışması kısa örneklerle doğrulandı; başka dağıtımlar ve uzun tam video akışı ayrıca denenmelidir. Modelleri, sanal ortamları ve medya/test çıktılarını Git'e eklemeyin.
