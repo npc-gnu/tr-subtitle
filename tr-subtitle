@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import warnings
@@ -97,13 +98,13 @@ def load_whisper_model(model_name: str):
         return WhisperModel(model_name, device="cpu", compute_type=compute_type)
 
 
-def transcribe_whisper_vulkan(source: Path, language: str | None) -> tuple[list[dict[str, object]], str]:
+def transcribe_whisper_vulkan(source: Path, language: str | None, progress_callback=None) -> tuple[list[dict[str, object]], str]:
     """Transcribe high-profile media with whisper.cpp's Vulkan backend."""
     with HIGH_GPU_LOCK:
-        return _transcribe_whisper_vulkan_locked(source, language)
+        return _transcribe_whisper_vulkan_locked(source, language, progress_callback)
 
 
-def _transcribe_whisper_vulkan_locked(source: Path, language: str | None) -> tuple[list[dict[str, object]], str]:
+def _transcribe_whisper_vulkan_locked(source: Path, language: str | None, progress_callback=None) -> tuple[list[dict[str, object]], str]:
     if not WHISPER_CPP_BINARY.is_file() or not DEFAULT_WHISPER_CPP_MODEL.is_file():
         raise RuntimeError("Whisper Vulkan large-v3 modeli/çalıştırıcısı eksik; ./manage-ts.sh high profilini yeniden kurun.")
     # Free VRAM held by translation from a prior input before loading Whisper.
@@ -123,8 +124,25 @@ def _transcribe_whisper_vulkan_locked(source: Path, language: str | None) -> tup
                    "-l", language.split("-")[0] if language else "en", "-t", "4", "-sns", "-osrt", "-of", str(srt_base)]
         print(f"{source.name}: Whisper large-v3 Q5_0 Vulkan GPU üzerinde çalışıyor…", file=sys.stderr)
         started = time.monotonic()
-        completed = subprocess.run(command, capture_output=True, text=True,
-                                   encoding="utf-8", errors="replace")
+        duration_probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(audio)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        media_duration = float(duration_probe.stdout.strip()) if duration_probe.returncode == 0 else 0.0
+        progress_done = threading.Event()
+        progress_thread = None
+        if media_duration > 0 and progress_callback:
+            progress_thread = threading.Thread(target=lambda: _poll_whisper_cpp_progress(
+                source, srt_base, media_duration, started, progress_done, progress_callback), daemon=True)
+            progress_thread.start()
+        try:
+            completed = subprocess.run(command, capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace")
+        finally:
+            progress_done.set()
+            if progress_thread:
+                progress_thread.join()
+            if progress_callback:
+                progress_callback(None)
         output_log = completed.stderr + "\n" + completed.stdout
         if completed.returncode:
             detail = output_log.strip()
@@ -141,6 +159,14 @@ def _transcribe_whisper_vulkan_locked(source: Path, language: str | None) -> tup
         print(f"{source.name}: Whisper Vulkan {len(segments)} parça işledi ({int(time.monotonic() - started)} sn).",
               file=sys.stderr)
         return segments, language.split("-")[0] if language else "en"
+
+
+def _poll_whisper_cpp_progress(source: Path, srt_base: Path, duration: float, started: float,
+                               stop_event: threading.Event, progress_callback) -> None:
+    while not stop_event.wait(10):
+        # whisper.cpp publishes the SRT at completion, so a live ETA is not
+        # available from its CLI. Keep both timers visible while it runs.
+        progress_callback(None, None, time.monotonic() - started)
 
 
 def srt_time(seconds: float) -> str:
@@ -175,6 +201,116 @@ def parse_srt(text: str) -> list[dict[str, object]]:
         if subtitle_text:
             segments.append({"start": srt_seconds(start), "end": srt_seconds(end), "text": subtitle_text})
     return segments
+
+
+def format_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours:02}:{minutes:02}:{seconds:02}"
+    return f"{minutes:02}:{seconds:02}"
+
+
+def estimate_remaining(done: int, total: int, elapsed: float) -> float | None:
+    if done <= 0 or total <= 0:
+        return None
+    return max(0.0, elapsed / done * (total - done))
+
+
+def print_progress(label: str, done: int, total: int, elapsed: float) -> None:
+    remaining = estimate_remaining(done, total, elapsed)
+    current = f"kalan {format_duration(remaining)}" if remaining is not None else "süre hesaplanıyor"
+    print(f"\r{label}: {current} ({done}/{total})", end="", file=sys.stderr, flush=True)
+
+
+class OverallProgress:
+    def __init__(self, source: Path, total: int, started: float):
+        self.source = source
+        self.total = total
+        self.started = started
+        self.stage = "Altyazı çıkarımı"
+        self.stage_done = 0
+        self.stage_total = total
+        self.stage_started = started
+        self.transcription_cues = 0
+        self.lock = threading.Lock()
+
+    def set_stage(self, stage: str, done: int, total: int) -> None:
+        with self.lock:
+            self.stage = stage
+            self.stage_done = done
+            self.stage_total = total
+            self.stage_started = time.monotonic()
+        self.report()
+
+    def report(self, elapsed_override: float | None = None, *, segment_eta: str | None = None) -> None:
+        with self.lock:
+            stage, done, total = self.stage, self.stage_done, self.stage_total
+            total_elapsed = elapsed_override if elapsed_override is not None else time.monotonic() - self.started
+            stage_elapsed = elapsed_override if elapsed_override is not None else time.monotonic() - self.stage_started
+            translated_done = max(0, done - self.transcription_cues)
+            total_eta = estimate_remaining(translated_done, self.total, total_elapsed)
+            stage_eta = estimate_remaining(done, total, stage_elapsed)
+        total_text = f"~{format_duration(total_eta)}" if total_eta is not None else "hesaplanıyor"
+        stage_text = segment_eta or (f"~{format_duration(stage_eta)}" if stage_eta is not None else "hesaplanıyor")
+        print(f"\rToplam kalan: {total_text} | Bu işlem ({stage}) kalan: {stage_text} ({done}/{total})",
+              end="", file=sys.stderr, flush=True)
+
+    def tick(self) -> None:
+        self.report()
+
+    def whisper_tick(self, _done, _total, elapsed: float) -> None:
+        elapsed_text = format_duration(elapsed)
+        print(f"\rToplam kalan: hesaplanıyor | Bu işlem (Whisper): sürüyor ({elapsed_text} geçti)", end="",
+              file=sys.stderr, flush=True)
+
+    def set_cue_total(self, total: int) -> None:
+        with self.lock:
+            self.transcription_cues = total
+            self.total = total * 2
+            self.stage = "Çeviri"
+            self.stage_total = total
+            self.stage_done = 0
+            self.stage_started = time.monotonic()
+        self.report()
+
+    def close_line(self) -> None:
+        print(file=sys.stderr, flush=True)
+
+
+class ProgressReporter:
+    def __init__(self, label: str, done: int, total: int, started: float):
+        self.label = label
+        self.done = done
+        self.total = total
+        self.started = started
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def update(self, done: int) -> None:
+        with self.lock:
+            self.done = done
+        self._display()
+
+    def _display(self) -> None:
+        with self.lock:
+            done = self.done
+            elapsed = time.monotonic() - self.started
+        print_progress(self.label, done, self.total, elapsed)
+
+    def _run(self) -> None:
+        while not self.stop_event.wait(10):
+            self._display()
+
+    def close(self) -> None:
+        self.stop_event.set()
+        self.thread.join()
+        print(file=sys.stderr, flush=True)
 
 
 def subtitle_streams(video: Path) -> list[dict[str, object]]:
@@ -243,13 +379,13 @@ def extract_subtitles(path: Path, stream_index: int | None = None) -> list[dict[
 
 def translate(segments: list[dict[str, object]], model: Path | str, source_language: str,
              save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
-             translated: list[str] | None = None) -> list[str]:
+             translated: list[str] | None = None, progress_callback=None) -> list[str]:
     if isinstance(model, str) and model.startswith("ollama:"):
         return translate_gemma_ollama(segments, model.removeprefix("ollama:"), source_language,
-                                      save_every, checkpoint, checkpoint_data, list(translated or []))
+                                      save_every, checkpoint, checkpoint_data, list(translated or []), progress_callback)
     model = Path(model)
     if model.is_dir():
-        return translate_gemma(segments, model, source_language, save_every, checkpoint, checkpoint_data, list(translated or []))
+        return translate_gemma(segments, model, source_language, save_every, checkpoint, checkpoint_data, list(translated or []), progress_callback)
     crispasr = find_crispasr()
     if not crispasr:
         raise RuntimeError("crispasr bulunamadı. ./manage-ts.sh betiğini çalıştırın.")
@@ -259,28 +395,34 @@ def translate(segments: list[dict[str, object]], model: Path | str, source_langu
         raise RuntimeError("OPUS-MT modeli yalnızca İngilizceden Türkçeye çeviri yapar; kaynak dili --language en olarak belirtin.")
 
     translated = list(translated or [])
-    for start in range(len(translated), len(segments), save_every):
-        end = min(start + save_every, len(segments))
-        for index in range(start, end):
-            source = str(segments[index]["text"]).strip()
-            command = [crispasr, "--backend", "marian", "--model", str(model), "--text", source,
-                       "-sl", "en", "-tl", "tr", "--translate-max-tokens", "128"]
-            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if result.returncode:
-                raise RuntimeError(f"OPUS çevirisi başarısız oldu ({index + 1}. parça): {result.stderr[-1500:]}")
-            candidates = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-            if not candidates:
-                raise RuntimeError(f"OPUS boş çeviri döndürdü ({index + 1}. parça).")
-            translated.append(candidates[-1])
-        checkpoint_data["translated"] = translated
-        atomic_write_json(checkpoint, checkpoint_data)
-        print(f"Çeviri kaydedildi: {len(translated)}/{len(segments)}", file=sys.stderr)
+    try:
+        for start in range(len(translated), len(segments), save_every):
+            end = min(start + save_every, len(segments))
+            for index in range(start, end):
+                source = str(segments[index]["text"]).strip()
+                command = [crispasr, "--backend", "marian", "--model", str(model), "--text", source,
+                           "-sl", "en", "-tl", "tr", "--translate-max-tokens", "128"]
+                result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                if result.returncode:
+                    raise RuntimeError(f"OPUS çevirisi başarısız oldu ({index + 1}. parça): {result.stderr[-1500:]}")
+                candidates = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+                if not candidates:
+                    raise RuntimeError(f"OPUS boş çeviri döndürdü ({index + 1}. parça).")
+                translated.append(candidates[-1])
+                if progress_callback:
+                    progress_callback(len(translated))
+            checkpoint_data["translated"] = translated
+            atomic_write_json(checkpoint, checkpoint_data)
+            print(f"Çeviri kaydedildi: {len(translated)}/{len(segments)}", file=sys.stderr)
+    finally:
+        if progress_callback:
+            progress_callback(None)
     return translated
 
 
 def translate_gemma(segments: list[dict[str, object]], model: Path, source_language: str,
                     save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
-                    translated: list[str]) -> list[str]:
+                    translated: list[str], progress_callback=None) -> list[str]:
     if source_language.lower() not in {"english", "en"}:
         raise RuntimeError("TranslateGemma yüksek profili İngilizce kaynak altyazı için ayarlandı; --language en belirtin.")
     if not (model / "config.json").is_file():
@@ -292,7 +434,8 @@ def translate_gemma(segments: list[dict[str, object]], model: Path, source_langu
         raise RuntimeError("TranslateGemma için torch ve transformers eksik; ./manage-ts.sh high profilini tekrar kurun.") from exc
     processor = AutoProcessor.from_pretrained(model, local_files_only=True)
     translator = AutoModelForImageTextToText.from_pretrained(model, device_map="auto", torch_dtype="auto", local_files_only=True)
-    for start in range(len(translated), len(segments), save_every):
+    try:
+      for start in range(len(translated), len(segments), save_every):
         end = min(start + save_every, len(segments))
         for index in range(start, end):
             message = [{"role": "user", "content": [{"type": "text", "source_lang_code": "en", "target_lang_code": "tr", "text": str(segments[index]["text"]).strip()}]}]
@@ -304,9 +447,14 @@ def translate_gemma(segments: list[dict[str, object]], model: Path, source_langu
             if not text:
                 raise RuntimeError(f"TranslateGemma boş çeviri döndürdü ({index + 1}. parça).")
             translated.append(text)
+            if progress_callback:
+                progress_callback(len(translated))
         checkpoint_data["translated"] = translated
         atomic_write_json(checkpoint, checkpoint_data)
         print(f"Çeviri kaydedildi: {len(translated)}/{len(segments)}", file=sys.stderr)
+    finally:
+        if progress_callback:
+            progress_callback(None)
     return translated
 
 
@@ -324,15 +472,15 @@ def ollama_request(endpoint: str, payload: dict[str, object] | None = None) -> d
 
 def translate_gemma_ollama(segments: list[dict[str, object]], model: str, source_language: str,
                            save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
-                           translated: list[str]) -> list[str]:
+                           translated: list[str], progress_callback=None) -> list[str]:
     with HIGH_GPU_LOCK:
         return _translate_gemma_ollama_locked(segments, model, source_language, save_every,
-                                              checkpoint, checkpoint_data, translated)
+                                              checkpoint, checkpoint_data, translated, progress_callback)
 
 
 def _translate_gemma_ollama_locked(segments: list[dict[str, object]], model: str, source_language: str,
                                    save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
-                                   translated: list[str]) -> list[str]:
+                                   translated: list[str], progress_callback=None) -> list[str]:
     if source_language.lower() not in {"english", "en"}:
         raise RuntimeError("TranslateGemma high profili İngilizce kaynak için ayarlı; --language en belirtin.")
     try:
@@ -343,7 +491,8 @@ def _translate_gemma_ollama_locked(segments: list[dict[str, object]], model: str
         raise RuntimeError(f"Ollama modeli bulunamadı: {model}. ./manage-ts.sh --install-profile high çalıştırın.")
 
     translated = list(translated)
-    for start in range(len(translated), len(segments), save_every):
+    try:
+      for start in range(len(translated), len(segments), save_every):
         end = min(start + save_every, len(segments))
         for index in range(start, end):
             source = str(segments[index]["text"]).strip()
@@ -364,6 +513,8 @@ def _translate_gemma_ollama_locked(segments: list[dict[str, object]], model: str
             if not text:
                 raise RuntimeError(f"TranslateGemma boş çeviri döndürdü ({index + 1}. parça).")
             translated.append(text)
+            if progress_callback:
+                progress_callback(len(translated))
 
             # Ollama's ps endpoint reports actual GPU memory allocation. Do not
             # silently accept a CPU-only high-profile run.
@@ -377,6 +528,9 @@ def _translate_gemma_ollama_locked(segments: list[dict[str, object]], model: str
         checkpoint_data["translated"] = translated
         atomic_write_json(checkpoint, checkpoint_data)
         print(f"GPU çevirisi kaydedildi: {len(translated)}/{len(segments)}", file=sys.stderr)
+    finally:
+        if progress_callback:
+            progress_callback(None)
     return translated
 
 
@@ -668,6 +822,26 @@ MEDIA_EXTENSIONS = {".3g2", ".3gp", ".aac", ".aiff", ".alac", ".amr", ".ape", ".
 
 
 def process_video(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path) -> None:
+    process_started = time.monotonic()
+    overall_progress = OverallProgress(source, 1, process_started)
+    progress_timer_stop = threading.Event()
+    progress_timer = threading.Thread(target=_progress_timer, args=(overall_progress, progress_timer_stop), daemon=True)
+    progress_timer.start()
+    try:
+        _process_video(source, args, external_subtitle, output, overall_progress)
+    finally:
+        progress_timer_stop.set()
+        progress_timer.join()
+        overall_progress.close_line()
+
+
+def _progress_timer(progress: OverallProgress, stop_event: threading.Event) -> None:
+    while not stop_event.wait(10):
+        progress.tick()
+
+
+def _process_video(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path,
+                   overall_progress: OverallProgress) -> None:
     checkpoint = output.with_name(output.name + ".tr-subtitle-progress.json")
     stat = source.stat()
     model_value = args.translation_model
@@ -731,7 +905,9 @@ def process_video(source: Path, args: argparse.Namespace, external_subtitle: Pat
 
     if not segments:
         if whisper_backend == "whisper.cpp-vulkan-q5_0":
-            segments, whisper_detected_language = transcribe_whisper_vulkan(source, args.language)
+            overall_progress.set_stage("Altyazı çıkarımı", 0, 0)
+            segments, whisper_detected_language = transcribe_whisper_vulkan(source, args.language,
+                                                                             overall_progress.whisper_tick)
         else:
             try:
                 whisper = load_whisper_model(args.whisper_model)
@@ -740,26 +916,17 @@ def process_video(source: Path, args: argparse.Namespace, external_subtitle: Pat
             print(f"{source.name}: Whisper {args.whisper_model} çalışıyor…", file=sys.stderr)
             beam_size = 1 if sys.platform == "android" else 3
             segments_iter, info = whisper.transcribe(str(source), language=args.language, vad_filter=True, beam_size=beam_size)
-            progress_done = threading.Event()
-            progress_shown = threading.Event()
             processing_started = time.monotonic()
-
-            def show_whisper_progress() -> None:
-                while not progress_done.wait(15):
-                    elapsed = int(time.monotonic() - processing_started)
-                    print(f"{source.name}: Whisper {len(segments)} parça işledi; {elapsed} saniye geçti.", file=sys.stderr, flush=True)
-                    progress_shown.set()
-
-            progress_thread = threading.Thread(target=show_whisper_progress, daemon=True)
-            progress_thread.start()
+            overall_progress.set_stage("Altyazı çıkarımı", 0, 0)
+            extraction_reporter = ProgressReporter("Bu işlem (altyazı çıkarımı)", 0, 1, processing_started)
+            extraction_reporter.start()
             try:
                 for item in segments_iter:
                     segments.append({"start": item.start, "end": item.end, "text": item.text.strip()})
+                    extraction_reporter.total = max(extraction_reporter.total, len(segments) + 1)
+                    extraction_reporter.update(len(segments))
             finally:
-                progress_done.set()
-                progress_thread.join()
-                if progress_shown.is_set():
-                    print(file=sys.stderr)
+                extraction_reporter.close()
             whisper_detected_language = info.language
     if not segments:
         raise RuntimeError(f"{source.name}: Whisper konuşma içeren altyazı parçası bulamadı.")
@@ -767,6 +934,7 @@ def process_video(source: Path, args: argparse.Namespace, external_subtitle: Pat
     language_code = detected_language.split("-")[0].lower()
     language_name, language_iso = LANGUAGES.get(language_code, (language_code, language_code))
     print(f"{source.name}: {language_name}; {len(segments)} parça.", file=sys.stderr)
+    overall_progress.set_cue_total(len(segments))
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tr-subtitle-") as workdir:
@@ -776,7 +944,21 @@ def process_video(source: Path, args: argparse.Namespace, external_subtitle: Pat
         checkpoint_data.update(identity)
         checkpoint_data.update({"segments": segments, "detected_language": detected_language, "translated": translated})
         atomic_write_json(checkpoint, checkpoint_data)
-        translated = translate(segments, model_path, language_name, args.save, checkpoint, checkpoint_data, translated)
+        overall_progress.set_stage("Çeviri", len(translated), len(segments))
+        translation_started = time.monotonic()
+        reporter = ProgressReporter("Bu işlem (çeviri)", len(translated), len(segments), translation_started)
+        reporter.start()
+        def translation_progress(done: int | None) -> None:
+            if done is not None:
+                reporter.update(done)
+                with overall_progress.lock:
+                    overall_progress.stage_done = done
+                overall_progress.report()
+        try:
+            translated = translate(segments, model_path, language_name, args.save, checkpoint,
+                                   checkpoint_data, translated, translation_progress)
+        finally:
+            reporter.close()
         write_srt(turkish_srt, segments, translated)
 
         fd, temp_name = tempfile.mkstemp(prefix=".tr-subtitle-", suffix=".mkv", dir=output.parent)
@@ -843,6 +1025,7 @@ def main() -> int:
     parser.add_argument("-l", "--language", help="Kaynak dili (örn. en); varsayılan otomatik algılama")
     parser.add_argument("-m", "--translation-model", default=None, help="Çeviri modelini profil varsayılanı dışında seç")
     parser.add_argument("-s", "--save", type=int, default=3, metavar="PARÇA", help="Çeviri kayıt aralığı (varsayılan: 3)")
+    parser.add_argument("--error-log", type=Path, metavar="DOSYA", help="Hataları ayrıntılı traceback ile bu dosyaya da kaydet")
     argv = sys.argv[1:]
     # Accept the convenient `--mkv-action remove -i . all` form as an alias.
     if "--mkv-action" in argv and "remove" in argv and argv[-1:] == ["all"] and "--mkv-subtitle" not in argv:
@@ -904,6 +1087,8 @@ def main() -> int:
         parser.error("--thread en az 1 olmalı")
     if args.save < 1:
         parser.error("--save en az 1 olmalı")
+    if args.error_log:
+        args.error_log = args.error_log.expanduser().resolve()
     if not shutil.which("ffmpeg"):
         parser.error("ffmpeg bulunamadı")
     if args.copy is not None and len(args.copy) > 2:
@@ -974,6 +1159,21 @@ def main() -> int:
     if len(set(outputs)) != len(outputs):
         parser.error("Birden fazla giriş aynı çıktı dosyasına yönlendiriliyor")
     failures = 0
+    error_log_lock = threading.Lock()
+    if args.error_log:
+        args.error_log.parent.mkdir(parents=True, exist_ok=True)
+        with args.error_log.open("a", encoding="utf-8") as log:
+            log.write(f"\n=== tr-subtitle çalıştırması: {time.strftime('%Y-%m-%d %H:%M:%S %z')} ===\n")
+
+    def record_error(source: Path, exc: BaseException) -> None:
+        detail = f"[{time.strftime('%Y-%m-%d %H:%M:%S %z')}] Dosya: {source}\n{type(exc).__name__}: {exc}\n{''.join(traceback.format_exception(exc))}\n"
+        print(f"Hata ({source}): {exc}", file=sys.stderr, flush=True)
+        if args.error_log:
+            with error_log_lock:
+                with args.error_log.open("a", encoding="utf-8") as log:
+                    log.write(detail)
+                    log.flush()
+
     with ThreadPoolExecutor(max_workers=args.thread) as executor:
         futures = {executor.submit(process_video, source, args, subtitle_map.get(source), output): source
                    for source, output in zip(sources, outputs)}
@@ -983,7 +1183,7 @@ def main() -> int:
                 future.result()
             except Exception as exc:
                 failures += 1
-                print(f"Hata ({source.name}): {exc}", file=sys.stderr)
+                record_error(source, exc)
     return 1 if failures else 0
 
 

@@ -91,6 +91,14 @@ Varsayılan işlem kaynak dosyasını günceller. `-c/--copy` kaynak dosyayı ko
 
 Çeviri ilerlemesi her 3 altyazıda bir çıktı yanındaki `.tr-subtitle-progress.json` dosyasına kaydedilir. Aynı komutu yeniden çalıştırmak altyazı çıkarımını ve tamamlanmış çevirileri sürdürür; başarılı işlem sonunda kayıt silinir.
 
+İşlem sırasında iki kalan süre göstergesi görünür: toplam tahmin (altyazı çıkarımı ve çeviri) ile geçerli aşamanın tahmini. Tahminler ilk ölçümlerden sonra oluşur ve işlem hızına göre değişebilir. Whisper C++ Vulkan arka ucu ara ilerleme sağlamadığından çıkarım sürerken toplam süre “hesaplanıyor”, geçerli işlem ise geçen süre olarak gösterilir. Hatalar ekrana dosya adıyla yazılır. Ayrıntılı Python hata kaydını da saklamak için `--error-log` kullanın:
+
+```bash
+./tr-subtitle -i video.mp4 --copy --error-log tr-subtitle-errors.log
+```
+
+Bu dosya her hata için zaman damgası, dosya yolu ve ayrıntılı traceback ekler; mevcut günlük dosyasının sonuna yazar.
+
 ## MKV altyazı yönetimi
 
 Uygulamayı giriş dosyası olmadan veya `--mkv` ile çalıştırınca etkileşimli MKV menüsü açılır. Betikler için aynı işlemler `--mkv-action` ile kullanılabilir:

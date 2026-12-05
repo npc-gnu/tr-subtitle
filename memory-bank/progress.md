@@ -17,6 +17,9 @@
 
 ## Validation and next step
 
+- Added two-line ETA reporting (overall pipeline and current stage), visible Whisper C++ elapsed status, and optional append-only detailed error logs with `--error-log PATH`.
+- Python compilation, CLI help, and `git diff --check` passed for the progress/error reporting changes. A long-media inference run was not repeated.
+
 - Termux manual checks covered profile manager flows and earlier MKV list/extract/add/remove/rename operations. The newest multi-stream rename and recursive remove-all changes have syntax/help checks but still need a media sample run.
 - Python compilation, CLI help, and `git diff --check` passed after the latest changes.
 - High-profile inference was manually verified on Arch Linux x86_64 with RX 550. Other desktop distributions and end-to-end processing of a full user video have not been verified here.
