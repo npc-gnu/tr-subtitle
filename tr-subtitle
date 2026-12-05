@@ -121,32 +121,14 @@ def _transcribe_whisper_vulkan_locked(source: Path, language: str | None, progre
         if extraction.returncode:
             raise RuntimeError(f"FFmpeg ses çözümlenemedi: {extraction.stderr[-1200:]}")
         command = [str(WHISPER_CPP_BINARY), "-m", str(DEFAULT_WHISPER_CPP_MODEL), "-f", str(audio),
-                   "-l", language.split("-")[0] if language else "en", "-t", "4", "-sns", "-osrt", "-of", str(srt_base)]
+                   "-l", language.split("-")[0] if language else "en", "-t", "4", "-sns", "-pp", "-osrt", "-of", str(srt_base)]
         print(f"{source.name}: Whisper large-v3 Q5_0 Vulkan GPU üzerinde çalışıyor…", file=sys.stderr)
         started = time.monotonic()
         duration_probe = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(audio)],
             capture_output=True, text=True, encoding="utf-8", errors="replace")
         media_duration = float(duration_probe.stdout.strip()) if duration_probe.returncode == 0 else 0.0
-        progress_done = threading.Event()
-        progress_thread = None
-        if media_duration > 0 and progress_callback:
-            progress_thread = threading.Thread(target=lambda: _poll_whisper_cpp_progress(
-                source, srt_base, media_duration, started, progress_done, progress_callback), daemon=True)
-            progress_thread.start()
-        try:
-            completed = subprocess.run(command, capture_output=True, text=True,
-                                       encoding="utf-8", errors="replace")
-        finally:
-            progress_done.set()
-            if progress_thread:
-                progress_thread.join()
-            if progress_callback:
-                progress_callback(None)
-        output_log = completed.stderr + "\n" + completed.stdout
-        if completed.returncode:
-            detail = output_log.strip()
-            raise RuntimeError(f"Whisper Vulkan başarısız oldu: {detail[-1800:]}")
+        output_log = run_whisper_with_progress(command, source, started, progress_callback, media_duration)
         if "using Vulkan backend" not in output_log:
             raise RuntimeError("whisper.cpp çalıştı ancak Vulkan GPU backend'ini başlatmadı; CPU'ya sessiz geçiş engellendi. "
                                f"Ayrıntı: {output_log[-1200:]}")
@@ -161,12 +143,55 @@ def _transcribe_whisper_vulkan_locked(source: Path, language: str | None, progre
         return segments, language.split("-")[0] if language else "en"
 
 
-def _poll_whisper_cpp_progress(source: Path, srt_base: Path, duration: float, started: float,
-                               stop_event: threading.Event, progress_callback) -> None:
-    while not stop_event.wait(10):
-        # whisper.cpp publishes the SRT at completion, so a live ETA is not
-        # available from its CLI. Keep both timers visible while it runs.
-        progress_callback(None, None, time.monotonic() - started)
+def run_whisper_with_progress(command: list[str], source: Path, started: float, progress_callback=None,
+                              media_duration: float = 0.0) -> str:
+    """Stream whisper.cpp output so its native progress updates reach the terminal."""
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, encoding="utf-8", errors="replace", bufsize=1)
+    except OSError as exc:
+        raise RuntimeError(f"Whisper Vulkan çalıştırıcısı başlatılamadı: {exc}") from exc
+
+    output_lines: list[str] = []
+    progress_re = re.compile(r"progress\s*=\s*(\d{1,3})%", re.IGNORECASE)
+    assert process.stdout is not None
+    try:
+        for line in process.stdout:
+            output_lines.append(line)
+            match = progress_re.search(line)
+            if match:
+                percent = min(100, int(match.group(1)))
+                elapsed = time.monotonic() - started
+                eta = _whisper_eta(percent, elapsed, media_duration)
+                eta_label = f"~{format_duration(eta)}" if eta is not None else "hesaplanıyor"
+                print(f"\rWhisper altyazı çıkarımı: %{percent} | Bu işlem kalan {eta_label}",
+                      end="", file=sys.stderr, flush=True)
+                if progress_callback:
+                    progress_callback(percent, media_duration, elapsed)
+            elif "using Vulkan backend" in line:
+                print(f"{source.name}: {line.strip()}", file=sys.stderr, flush=True)
+        return_code = process.wait()
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    output_log = "".join(output_lines)
+    if return_code:
+        print(file=sys.stderr, flush=True)
+        raise RuntimeError(f"Whisper Vulkan başarısız oldu (çıkış kodu {return_code}): {output_log.strip()[-3000:]}")
+    print(file=sys.stderr, flush=True)
+    return output_log
+
+
+def _whisper_eta(percent: int, elapsed: float, media_duration: float) -> float | None:
+    if percent <= 0 or media_duration <= 0:
+        return None
+    completed_media = media_duration * min(percent, 100) / 100
+    if completed_media <= 0:
+        return None
+    seconds_per_media_second = elapsed / completed_media
+    remaining = media_duration - completed_media
+    return max(0.0, seconds_per_media_second * remaining)
 
 
 def srt_time(seconds: float) -> str:
@@ -261,9 +286,13 @@ class OverallProgress:
         self.report()
 
     def whisper_tick(self, _done, _total, elapsed: float) -> None:
-        elapsed_text = format_duration(elapsed)
-        print(f"\rToplam kalan: hesaplanıyor | Bu işlem (Whisper): sürüyor ({elapsed_text} geçti)", end="",
-              file=sys.stderr, flush=True)
+        # The whisper.cpp progress callback supplies a percentage in _done.
+        percent = max(0, min(100, int(_done or 0)))
+        eta = _whisper_eta(percent, elapsed, float(_total or 0))
+        eta_text = format_duration(eta) if eta is not None else "hesaplanıyor"
+        print(f"\rToplam kalan: {('~' + eta_text) if eta is not None else eta_text} | "
+              f"Bu işlem (Whisper) kalan: {('~' + eta_text) if eta is not None else eta_text} ({percent}%)",
+              end="", file=sys.stderr, flush=True)
 
     def set_cue_total(self, total: int) -> None:
         with self.lock:
