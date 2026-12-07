@@ -280,18 +280,6 @@ def format_duration(seconds: float) -> str:
     return f"{minutes:02}:{seconds:02}"
 
 
-def estimate_remaining(done: int, total: int, elapsed: float) -> float | None:
-    if done <= 0 or total <= 0:
-        return None
-    return max(0.0, elapsed / done * (total - done))
-
-
-def print_progress(label: str, done: int, total: int, elapsed: float) -> None:
-    remaining = estimate_remaining(done, total, elapsed)
-    current = f"kalan {format_duration(remaining)}" if remaining is not None else "süre hesaplanıyor"
-    print(f"\r{label}: {current} ({done}/{total})", end="", file=sys.stderr, flush=True)
-
-
 class OverallProgress:
     def __init__(self, source: Path, total: int, started: float):
         self.source = source
@@ -309,6 +297,7 @@ class OverallProgress:
         self.tps = None
         self.translation_tokens = 0
         self.translation_decode_seconds = 0.0
+        self.translation_base_done = 0
 
     def set_stage(self, stage: str, done: int, total: int) -> None:
         with self.lock:
@@ -317,6 +306,8 @@ class OverallProgress:
             self.stage_total = total
             self.stage_started = time.monotonic()
             self.stage_name = stage
+            if stage == "Çeviri":
+                self.translation_base_done = done
         self.render()
 
     def whisper_tick(self, stage, percent, eta=None, rate: float | None = None, token_count: int | None = None) -> None:
@@ -329,10 +320,11 @@ class OverallProgress:
             self.stage_eta = eta
             if rate is not None:
                 self.tps = rate
-            if stage == "Çeviri" and rate and token_count and self.stage_total > percent:
+            translated_this_run = max(0, percent - self.translation_base_done)
+            if stage == "Çeviri" and rate and token_count and self.stage_total > percent and translated_this_run:
                 self.translation_tokens += token_count
                 self.translation_decode_seconds += token_count / rate
-                average_tokens = self.translation_tokens / max(1, percent)
+                average_tokens = self.translation_tokens / translated_this_run
                 average_rate = self.translation_tokens / max(0.001, self.translation_decode_seconds)
                 eta = average_tokens * (self.stage_total - percent) / average_rate
                 self.stage_eta = eta
