@@ -344,7 +344,10 @@ class OverallProgress:
         total_text = f"~{format_duration(total_eta)}" if total_eta is not None else "hesaplanıyor"
         stage_text = f"~{format_duration(stage_eta)}" if stage_eta is not None else "ölçüm bekleniyor"
         progress_text = f"%{done:.1f}" if stage == "Altyazı çıkarımı" else f"{done}/{total} satır"
-        status = f"Toplam kalan: {total_text} | Şu an: {stage}, {progress_text}, kalan {stage_text}"
+        if stage == "Çeviri":
+            status = f"Çeviri kalan: {stage_text} ({progress_text})"
+        else:
+            status = f"Toplam kalan: {total_text} | Şu an: {stage}, {progress_text}, kalan {stage_text}"
         if self.show_tps and tps is not None:
             status += f" | {tps:.1f} token/sn"
         print("\r" + status.ljust(140), end="", file=sys.stderr, flush=True)
