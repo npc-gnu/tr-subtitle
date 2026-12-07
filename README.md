@@ -91,7 +91,7 @@ Varsayılan işlem kaynak dosyasını günceller. `-c/--copy` kaynak dosyayı ko
 
 Çeviri ilerlemesi her 3 altyazıda bir çıktı yanındaki `.tr-subtitle-progress.json` dosyasına kaydedilir. Aynı komutu yeniden çalıştırmak altyazı çıkarımını ve tamamlanmış çevirileri sürdürür; başarılı işlem sonunda kayıt silinir.
 
-İşlem sırasında tek bir satırda toplam ve geçerli aşamanın kalan süresi gösterilir; satır periyodik ve olay başına güncellenir, çıktılar üst üste yazılmaz. Whisper ETA'sı whisper.cpp'in gerçek decode token sayısı ve decode süresinden, TranslateGemma ETA'sı Ollama'nın `eval_count`/`eval_duration` verisinden hesaplanır. İlk ölçüm oluşana kadar ETA “hesaplanıyor” görünür. Token/saniye normalde gizlidir; göstermek için `-tps` ya da `--tokens-per-second` ekleyin:
+İlerleme tek bir satırda güncellenir. Altyazı çıkarımı sırasında toplam ve geçerli aşamanın kalan süreleri gösterilir; çeviri aşamasında yalnızca çevirinin kalan süresi gösterilir. Whisper ETA'sı whisper.cpp'in decode token sayısı ve decode süresinden, TranslateGemma ETA'sı Ollama'nın `eval_count`/`eval_duration` değerlerinden hesaplanır. İlk token hızı ölçülene kadar ETA “hesaplanıyor” görünür. High profilde uzun sesler 10 dakikalık parçalar halinde işlenir. Token/saniye normalde gizlidir; göstermek için `-tps` ya da `--tokens-per-second` ekleyin:
 
 ```bash
 ./tr-subtitle -i video.mp4 --tokens-per-second

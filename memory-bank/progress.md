@@ -17,8 +17,8 @@
 
 ## Validation and next step
 
-- Added two-line ETA reporting (overall pipeline and current stage), visible Whisper C++ elapsed status, and optional append-only detailed error logs with `--error-log PATH`.
-- Python compilation, CLI help, and `git diff --check` passed for the progress/error reporting changes. A long-media inference run was not repeated.
+- Added a single-line progress display. It shows total and current-stage ETA during transcription, then only translation ETA during translation. ETA uses Whisper decode token count/time or Ollama `eval_count`/`eval_duration`; `-tps`/`--tokens-per-second` optionally exposes measured token/s. High-profile transcription processes 10-minute audio chunks.
+- Verified end-to-end on the short `test-video` sample: Whisper extracted 15 cues, TranslateGemma translated all 15, and FFmpeg muxed English and Turkish subtitle tracks. `ffprobe` confirmed the `eng` and `tur` tracks. Python compilation, CLI help, progress display visibility, and `git diff --check` passed.
 
 - Termux manual checks covered profile manager flows and earlier MKV list/extract/add/remove/rename operations. The newest multi-stream rename and recursive remove-all changes have syntax/help checks but still need a media sample run.
 - Python compilation, CLI help, and `git diff --check` passed after the latest changes.
