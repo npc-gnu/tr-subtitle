@@ -354,9 +354,12 @@ class OverallProgress:
             self.transcription_cues = total
             self.total = total * 2
             self.stage = "Çeviri"
+            self.stage_name = "Çeviri"
             self.stage_total = total
             self.stage_done = 0
             self.stage_started = time.monotonic()
+            self.stage_eta = None
+            self.total_eta = None
         self.render()
 
     def close_line(self) -> None:
