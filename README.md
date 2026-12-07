@@ -91,7 +91,13 @@ Varsayılan işlem kaynak dosyasını günceller. `-c/--copy` kaynak dosyayı ko
 
 Çeviri ilerlemesi her 3 altyazıda bir çıktı yanındaki `.tr-subtitle-progress.json` dosyasına kaydedilir. Aynı komutu yeniden çalıştırmak altyazı çıkarımını ve tamamlanmış çevirileri sürdürür; başarılı işlem sonunda kayıt silinir.
 
-İşlem sırasında iki kalan süre göstergesi görünür: toplam tahmin (altyazı çıkarımı ve çeviri) ile geçerli aşamanın tahmini. Tahminler ilk ölçümlerden sonra oluşur ve işlem hızına göre değişebilir. whisper.cpp Vulkan'ın yerel yüzde ilerlemesi kullanılır. Hatalar ekrana dosya adıyla yazılır. Ayrıntılı Python hata kaydını da saklamak için `--error-log` kullanın:
+İşlem sırasında tek bir satırda toplam ve geçerli aşamanın kalan süresi gösterilir; satır periyodik ve olay başına güncellenir, çıktılar üst üste yazılmaz. Whisper ETA'sı whisper.cpp'in gerçek decode token sayısı ve decode süresinden, TranslateGemma ETA'sı Ollama'nın `eval_count`/`eval_duration` verisinden hesaplanır. İlk ölçüm oluşana kadar ETA “hesaplanıyor” görünür. Token/saniye normalde gizlidir; göstermek için `-tps` ya da `--tokens-per-second` ekleyin:
+
+```bash
+./tr-subtitle -i video.mp4 --tokens-per-second
+```
+
+Hatalar ekrana dosya adıyla yazılır. Ayrıntılı Python hata kaydını da saklamak için `--error-log` kullanın:
 
 ```bash
 ./tr-subtitle -i video.mp4 --copy --error-log tr-subtitle-errors.log

@@ -188,17 +188,11 @@ def run_whisper_with_progress(command: list[str], source: Path, started: float, 
             if match:
                 percent = min(100, int(match.group(1)))
                 elapsed = time.monotonic() - started
-                eta = _whisper_eta(percent, elapsed, media_duration)
+                eta = None
                 eta_label = f"~{format_duration(eta)}" if eta is not None else "hesaplanıyor"
-                overall_percent = int((chunk_index + percent / 100) / chunk_count * 100)
-                total_elapsed = time.monotonic() - pipeline_started if pipeline_started is not None else elapsed
-                overall_eta = total_elapsed * (100 - overall_percent) / overall_percent if overall_percent else None
-                overall_label = f"~{format_duration(overall_eta)}" if overall_eta is not None else "hesaplanıyor"
-                print(f"\rToplam çıkarım: %{overall_percent} kalan {overall_label} | "
-                      f"Bu işlem: parça {chunk_index + 1}/{chunk_count}, %{percent} kalan {eta_label}",
-                      end="", file=sys.stderr, flush=True)
+                overall_percent = (chunk_index + percent / 100) / chunk_count * 100
                 if progress_callback:
-                    progress_callback(overall_percent, 100, elapsed)
+                    progress_callback("Altyazı çıkarımı", overall_percent, eta)
             elif re.search(r"using .*Vulkan.* backend", line, re.IGNORECASE):
                 print(f"{source.name}: {line.strip()}", file=sys.stderr, flush=True)
             elif "processing '" in line:
@@ -211,6 +205,12 @@ def run_whisper_with_progress(command: list[str], source: Path, started: float, 
         process.wait()
         raise
     output_log = "".join(output_lines)
+    metrics = whisper_token_metrics(output_log)
+    if progress_callback and metrics:
+        rate, decoded_tokens = metrics
+        remaining_media = media_duration * max(0, chunk_count - chunk_index - 1)
+        eta = decoded_tokens * remaining_media / media_duration / rate if media_duration and rate else 0.0
+        progress_callback("Altyazı çıkarımı", (chunk_index + 1) / chunk_count * 100, eta, rate)
     if return_code:
         print(file=sys.stderr, flush=True)
         raise RuntimeError(f"Whisper Vulkan başarısız oldu (çıkış kodu {return_code}): {output_log.strip()[-3000:]}")
@@ -227,6 +227,14 @@ def _whisper_eta(percent: int, elapsed: float, media_duration: float) -> float |
     seconds_per_media_second = elapsed / completed_media
     remaining = media_duration - completed_media
     return max(0.0, seconds_per_media_second * remaining)
+
+
+def whisper_token_metrics(output_log: str) -> tuple[float, int] | None:
+    match = re.search(r"decode time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s+runs", output_log, re.IGNORECASE)
+    if not match:
+        return None
+    milliseconds, tokens = float(match.group(1)), int(match.group(2))
+    return (tokens * 1000 / milliseconds, tokens) if milliseconds > 0 and tokens > 0 else None
 
 
 def srt_time(seconds: float) -> str:
@@ -295,6 +303,12 @@ class OverallProgress:
         self.stage_started = started
         self.transcription_cues = 0
         self.lock = threading.Lock()
+        self.show_tps = False
+        self.stage_eta = None
+        self.total_eta = None
+        self.tps = None
+        self.translation_tokens = 0
+        self.translation_decode_seconds = 0.0
 
     def set_stage(self, stage: str, done: int, total: int) -> None:
         with self.lock:
@@ -302,32 +316,46 @@ class OverallProgress:
             self.stage_done = done
             self.stage_total = total
             self.stage_started = time.monotonic()
-        self.report()
+            self.stage_name = stage
+        self.render()
 
-    def report(self, elapsed_override: float | None = None, *, segment_eta: str | None = None) -> None:
+    def whisper_tick(self, stage, percent, eta=None, rate: float | None = None, token_count: int | None = None) -> None:
+        if isinstance(stage, int):
+            stage, percent, eta = "Çeviri", stage, None
         with self.lock:
-            stage, done, total = self.stage, self.stage_done, self.stage_total
-            total_elapsed = elapsed_override if elapsed_override is not None else time.monotonic() - self.started
-            stage_elapsed = elapsed_override if elapsed_override is not None else time.monotonic() - self.stage_started
-            translated_done = max(0, done - self.transcription_cues)
-            total_eta = estimate_remaining(translated_done, self.total, total_elapsed)
-            stage_eta = estimate_remaining(done, total, stage_elapsed)
+            self.stage_name = str(stage)
+            self.stage_done = percent
+            self.stage_total = 100 if stage == "Altyazı çıkarımı" else self.stage_total
+            self.stage_eta = eta
+            if rate is not None:
+                self.tps = rate
+            if stage == "Çeviri" and rate and token_count and self.stage_total > percent:
+                self.translation_tokens += token_count
+                self.translation_decode_seconds += token_count / rate
+                average_tokens = self.translation_tokens / max(1, percent)
+                average_rate = self.translation_tokens / max(0.001, self.translation_decode_seconds)
+                eta = average_tokens * (self.stage_total - percent) / average_rate
+                self.stage_eta = eta
+                self.total_eta = eta
+            elif stage == "Çeviri" and rate:
+                self.stage_eta = 0.0
+                self.total_eta = 0.0
+            if eta is not None:
+                self.total_eta = eta
+        self.render()
+
+    def render(self) -> None:
+        with self.lock:
+            stage = getattr(self, "stage_name", self.stage)
+            total_eta, stage_eta = self.total_eta, self.stage_eta
+            done, total, tps = self.stage_done, self.stage_total, self.tps
         total_text = f"~{format_duration(total_eta)}" if total_eta is not None else "hesaplanıyor"
-        stage_text = segment_eta or (f"~{format_duration(stage_eta)}" if stage_eta is not None else "hesaplanıyor")
-        print(f"\rToplam kalan: {total_text} | Bu işlem ({stage}) kalan: {stage_text} ({done}/{total})",
-              end="", file=sys.stderr, flush=True)
-
-    def tick(self) -> None:
-        self.report()
-
-    def whisper_tick(self, _done, _total, elapsed: float) -> None:
-        # The whisper.cpp progress callback supplies a percentage in _done.
-        percent = max(0, min(100, int(_done or 0)))
-        eta = _whisper_eta(percent, elapsed, float(_total or 0))
-        eta_text = format_duration(eta) if eta is not None else "hesaplanıyor"
-        print(f"\rToplam kalan: {('~' + eta_text) if eta is not None else eta_text} | "
-              f"Bu işlem (Whisper) kalan: {('~' + eta_text) if eta is not None else eta_text} ({percent}%)",
-              end="", file=sys.stderr, flush=True)
+        stage_text = f"~{format_duration(stage_eta)}" if stage_eta is not None else "ölçüm bekleniyor"
+        progress_text = f"%{done:.1f}" if stage == "Altyazı çıkarımı" else f"{done}/{total} satır"
+        status = f"Toplam kalan: {total_text} | Şu an: {stage}, {progress_text}, kalan {stage_text}"
+        if self.show_tps and tps is not None:
+            status += f" | {tps:.1f} token/sn"
+        print("\r" + status.ljust(140), end="", file=sys.stderr, flush=True)
 
     def set_cue_total(self, total: int) -> None:
         with self.lock:
@@ -337,43 +365,9 @@ class OverallProgress:
             self.stage_total = total
             self.stage_done = 0
             self.stage_started = time.monotonic()
-        self.report()
+        self.render()
 
     def close_line(self) -> None:
-        print(file=sys.stderr, flush=True)
-
-
-class ProgressReporter:
-    def __init__(self, label: str, done: int, total: int, started: float):
-        self.label = label
-        self.done = done
-        self.total = total
-        self.started = started
-        self.lock = threading.Lock()
-        self.stop_event = threading.Event()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-
-    def start(self) -> None:
-        self.thread.start()
-
-    def update(self, done: int) -> None:
-        with self.lock:
-            self.done = done
-        self._display()
-
-    def _display(self) -> None:
-        with self.lock:
-            done = self.done
-            elapsed = time.monotonic() - self.started
-        print_progress(self.label, done, self.total, elapsed)
-
-    def _run(self) -> None:
-        while not self.stop_event.wait(10):
-            self._display()
-
-    def close(self) -> None:
-        self.stop_event.set()
-        self.thread.join()
         print(file=sys.stderr, flush=True)
 
 
@@ -578,7 +572,10 @@ def _translate_gemma_ollama_locked(segments: list[dict[str, object]], model: str
                 raise RuntimeError(f"TranslateGemma boş çeviri döndürdü ({index + 1}. parça).")
             translated.append(text)
             if progress_callback:
-                progress_callback(len(translated))
+                eval_count = int(result.get("eval_count", 0))
+                eval_duration = int(result.get("eval_duration", 0))
+                rate = eval_count * 1_000_000_000 / eval_duration if eval_count and eval_duration else None
+                progress_callback(len(translated), rate, eval_count)
 
             # Ollama's ps endpoint reports actual GPU memory allocation. Do not
             # silently accept a CPU-only high-profile run.
@@ -888,20 +885,11 @@ MEDIA_EXTENSIONS = {".3g2", ".3gp", ".aac", ".aiff", ".alac", ".amr", ".ape", ".
 def process_video(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path) -> None:
     process_started = time.monotonic()
     overall_progress = OverallProgress(source, 1, process_started)
-    progress_timer_stop = threading.Event()
-    progress_timer = threading.Thread(target=_progress_timer, args=(overall_progress, progress_timer_stop), daemon=True)
-    progress_timer.start()
+    overall_progress.show_tps = args.show_tps
     try:
         _process_video(source, args, external_subtitle, output, overall_progress)
     finally:
-        progress_timer_stop.set()
-        progress_timer.join()
         overall_progress.close_line()
-
-
-def _progress_timer(progress: OverallProgress, stop_event: threading.Event) -> None:
-    while not stop_event.wait(10):
-        progress.tick()
 
 
 def _process_video(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path,
@@ -980,17 +968,10 @@ def _process_video(source: Path, args: argparse.Namespace, external_subtitle: Pa
             print(f"{source.name}: Whisper {args.whisper_model} çalışıyor…", file=sys.stderr)
             beam_size = 1 if sys.platform == "android" else 3
             segments_iter, info = whisper.transcribe(str(source), language=args.language, vad_filter=True, beam_size=beam_size)
-            processing_started = time.monotonic()
             overall_progress.set_stage("Altyazı çıkarımı", 0, 0)
-            extraction_reporter = ProgressReporter("Bu işlem (altyazı çıkarımı)", 0, 1, processing_started)
-            extraction_reporter.start()
-            try:
-                for item in segments_iter:
-                    segments.append({"start": item.start, "end": item.end, "text": item.text.strip()})
-                    extraction_reporter.total = max(extraction_reporter.total, len(segments) + 1)
-                    extraction_reporter.update(len(segments))
-            finally:
-                extraction_reporter.close()
+            for item in segments_iter:
+                segments.append({"start": item.start, "end": item.end, "text": item.text.strip()})
+                overall_progress.whisper_tick("Altyazı çıkarımı", len(segments), None)
             whisper_detected_language = info.language
     if not segments:
         raise RuntimeError(f"{source.name}: Whisper konuşma içeren altyazı parçası bulamadı.")
@@ -1009,20 +990,11 @@ def _process_video(source: Path, args: argparse.Namespace, external_subtitle: Pa
         checkpoint_data.update({"segments": segments, "detected_language": detected_language, "translated": translated})
         atomic_write_json(checkpoint, checkpoint_data)
         overall_progress.set_stage("Çeviri", len(translated), len(segments))
-        translation_started = time.monotonic()
-        reporter = ProgressReporter("Bu işlem (çeviri)", len(translated), len(segments), translation_started)
-        reporter.start()
-        def translation_progress(done: int | None) -> None:
+        def translation_progress(done: int | None, rate: float | None = None, token_count: int | None = None) -> None:
             if done is not None:
-                reporter.update(done)
-                with overall_progress.lock:
-                    overall_progress.stage_done = done
-                overall_progress.report()
-        try:
-            translated = translate(segments, model_path, language_name, args.save, checkpoint,
-                                   checkpoint_data, translated, translation_progress)
-        finally:
-            reporter.close()
+                overall_progress.whisper_tick("Çeviri", done, None, rate, token_count)
+        translated = translate(segments, model_path, language_name, args.save, checkpoint,
+                               checkpoint_data, translated, translation_progress)
         write_srt(turkish_srt, segments, translated)
 
         fd, temp_name = tempfile.mkstemp(prefix=".tr-subtitle-", suffix=".mkv", dir=output.parent)
@@ -1089,6 +1061,8 @@ def main() -> int:
     parser.add_argument("-l", "--language", help="Kaynak dili (örn. en); varsayılan otomatik algılama")
     parser.add_argument("-m", "--translation-model", default=None, help="Çeviri modelini profil varsayılanı dışında seç")
     parser.add_argument("-s", "--save", type=int, default=3, metavar="PARÇA", help="Çeviri kayıt aralığı (varsayılan: 3)")
+    parser.add_argument("-tps", "--tokens-per-second", dest="show_tps", action="store_true",
+                        help="Gerçek model token/saniye hızını ilerleme satırında göster")
     parser.add_argument("--error-log", type=Path, metavar="DOSYA", help="Hataları ayrıntılı traceback ile bu dosyaya da kaydet")
     argv = sys.argv[1:]
     # Accept the convenient `--mkv-action remove -i . all` form as an alias.
