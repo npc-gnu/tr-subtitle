@@ -60,3 +60,8 @@ llama.cpp/
 hightranslater.env
 *.env
 *.download/
+
+# Explicit test media tracked through Git LFS
+!/test-video/
+/test-video/*
+!/test-video/*.webm

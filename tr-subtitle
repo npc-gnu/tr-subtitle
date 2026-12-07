@@ -112,39 +112,65 @@ def _transcribe_whisper_vulkan_locked(source: Path, language: str | None, progre
                    capture_output=True, text=True, timeout=60, check=False)
     with tempfile.TemporaryDirectory(prefix="tr-subtitle-whisper-vulkan-") as directory:
         work = Path(directory)
-        audio = work / "audio.wav"
-        srt_base = work / "transcription"
-        extraction = subprocess.run(
-            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if extraction.returncode:
-            raise RuntimeError(f"FFmpeg ses çözümlenemedi: {extraction.stderr[-1200:]}")
-        command = [str(WHISPER_CPP_BINARY), "-m", str(DEFAULT_WHISPER_CPP_MODEL), "-f", str(audio),
-                   "-l", language.split("-")[0] if language else "en", "-t", "4", "-sns", "-pp", "-osrt", "-of", str(srt_base)]
-        print(f"{source.name}: Whisper large-v3 Q5_0 Vulkan GPU üzerinde çalışıyor…", file=sys.stderr)
-        started = time.monotonic()
         duration_probe = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(audio)],
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(source)],
             capture_output=True, text=True, encoding="utf-8", errors="replace")
         media_duration = float(duration_probe.stdout.strip()) if duration_probe.returncode == 0 else 0.0
-        output_log = run_whisper_with_progress(command, source, started, progress_callback, media_duration)
-        if "using Vulkan backend" not in output_log:
-            raise RuntimeError("whisper.cpp çalıştı ancak Vulkan GPU backend'ini başlatmadı; CPU'ya sessiz geçiş engellendi. "
-                               f"Ayrıntı: {output_log[-1200:]}")
-        srt_path = srt_base.with_suffix(".srt")
-        if not srt_path.is_file():
-            raise RuntimeError("Whisper Vulkan SRT çıktısı üretmedi.")
-        segments = parse_srt(srt_path.read_text(encoding="utf-8-sig"))
+        if media_duration <= 0:
+            raise RuntimeError(f"Giriş ses/video süresi okunamadı: {source}")
+        chunk_duration = 600
+        print(f"{source.name}: {format_duration(media_duration)} ses {chunk_duration}-saniyelik parçalarda işlenecek.",
+              file=sys.stderr, flush=True)
+        print(f"{source.name}: Whisper large-v3 Q5_0 Vulkan GPU üzerinde çalışıyor…", file=sys.stderr)
+        started = time.monotonic()
+        chunk_segments: list[dict[str, object]] = []
+        chunk_count = int((media_duration + chunk_duration - 1) // chunk_duration)
+        for chunk_index in range(chunk_count):
+            offset = chunk_index * chunk_duration
+            length = min(chunk_duration, media_duration - offset)
+            chunk_base = work / f"transcription-{chunk_index:04d}"
+            audio = work / f"audio-{chunk_index:04d}.wav"
+            extraction = subprocess.run(
+                ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", str(offset),
+                 "-i", str(source), "-t", str(length), "-vn", "-ac", "1", "-ar", "16000",
+                 "-c:a", "pcm_s16le", str(audio)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if extraction.returncode:
+                raise RuntimeError(f"FFmpeg ses parçası {chunk_index + 1}/{chunk_count} çıkarılamadı: "
+                                   f"{extraction.stderr[-1200:]}")
+            command = [str(WHISPER_CPP_BINARY), "-m", str(DEFAULT_WHISPER_CPP_MODEL), "-f", str(audio), "-l",
+                       language.split("-")[0] if language else "en", "-t", "4", "-bs", "1", "-bo", "1",
+                       "-sns", "-pp", "-osrt", "-of", str(chunk_base)]
+            chunk_started = time.monotonic()
+            print(f"{source.name}: Ses parçası {chunk_index + 1}/{chunk_count} ({format_duration(offset)}–"
+                  f"{format_duration(offset + length)}).", file=sys.stderr, flush=True)
+            output_log = run_whisper_with_progress(command, source, chunk_started, progress_callback, length,
+                                                   chunk_index, chunk_count, started)
+            if not re.search(r"using .*Vulkan.* backend", output_log, re.IGNORECASE):
+                raise RuntimeError("whisper.cpp çalıştı ancak Vulkan GPU backend'ini başlatmadı; CPU'ya sessiz geçiş engellendi. "
+                                   f"Ayrıntı: {output_log[-1200:]}")
+            srt_path = chunk_base.with_suffix(".srt")
+            if not srt_path.is_file():
+                raise RuntimeError(f"Whisper ses parçası {chunk_index + 1}/{chunk_count} SRT çıktısı üretmedi.")
+            segments = parse_srt(srt_path.read_text(encoding="utf-8-sig"))
+            for segment in segments:
+                segment["start"] = float(segment["start"]) + offset
+                segment["end"] = float(segment["end"]) + offset
+            chunk_segments.extend(segments)
+            if not segments:
+                print(f"{source.name}: {chunk_index + 1}. ses parçasında konuşma bulunmadı.",
+                      file=sys.stderr, flush=True)
+        segments = chunk_segments
         if not segments:
-            raise RuntimeError(f"{source.name}: Whisper Vulkan konuşma içeren altyazı bulamadı.")
+            raise RuntimeError(f"{source.name}: Whisper Vulkan konuşma içeren altyazı parçası bulamadı.")
         print(f"{source.name}: Whisper Vulkan {len(segments)} parça işledi ({int(time.monotonic() - started)} sn).",
               file=sys.stderr)
         return segments, language.split("-")[0] if language else "en"
 
 
 def run_whisper_with_progress(command: list[str], source: Path, started: float, progress_callback=None,
-                              media_duration: float = 0.0) -> str:
+                              media_duration: float = 0.0, chunk_index: int = 0, chunk_count: int = 1,
+                              pipeline_started: float | None = None) -> str:
     """Stream whisper.cpp output so its native progress updates reach the terminal."""
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -164,11 +190,20 @@ def run_whisper_with_progress(command: list[str], source: Path, started: float, 
                 elapsed = time.monotonic() - started
                 eta = _whisper_eta(percent, elapsed, media_duration)
                 eta_label = f"~{format_duration(eta)}" if eta is not None else "hesaplanıyor"
-                print(f"\rWhisper altyazı çıkarımı: %{percent} | Bu işlem kalan {eta_label}",
+                overall_percent = int((chunk_index + percent / 100) / chunk_count * 100)
+                total_elapsed = time.monotonic() - pipeline_started if pipeline_started is not None else elapsed
+                overall_eta = total_elapsed * (100 - overall_percent) / overall_percent if overall_percent else None
+                overall_label = f"~{format_duration(overall_eta)}" if overall_eta is not None else "hesaplanıyor"
+                print(f"\rToplam çıkarım: %{overall_percent} kalan {overall_label} | "
+                      f"Bu işlem: parça {chunk_index + 1}/{chunk_count}, %{percent} kalan {eta_label}",
                       end="", file=sys.stderr, flush=True)
                 if progress_callback:
-                    progress_callback(percent, media_duration, elapsed)
-            elif "using Vulkan backend" in line:
+                    progress_callback(overall_percent, 100, elapsed)
+            elif re.search(r"using .*Vulkan.* backend", line, re.IGNORECASE):
+                print(f"{source.name}: {line.strip()}", file=sys.stderr, flush=True)
+            elif "processing '" in line:
+                print(f"{source.name}: {line.strip()}", file=sys.stderr, flush=True)
+            elif "failed to encode" in line.lower() or "encoder_begin_callback" in line:
                 print(f"{source.name}: {line.strip()}", file=sys.stderr, flush=True)
         return_code = process.wait()
     except BaseException:
