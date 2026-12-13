@@ -1015,7 +1015,7 @@ def _process_media(source: Path, args: argparse.Namespace, external_subtitle: Pa
         write_srt(turkish_srt, segments, translated)
 
         if audio_only:
-            output_base = output.with_suffix("") if output.suffix else output
+            output_base = source.with_suffix("")
             source_srt = output_base.with_name(f"{output_base.name}.{language_name}.srt")
             turkish_output = output_base.with_name(f"{output_base.name}.Turkish.srt")
             source_srt.parent.mkdir(parents=True, exist_ok=True)
@@ -1093,8 +1093,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="tr-subtitle", description="Yerel Whisper ve profil tabanlı çeviriyle videolara altyazı ekler veya ses dosyaları için SRT üretir.")
     parser.add_argument("-i", "--input", nargs="+", type=Path, metavar="YOL", help="İşlenecek dosya veya dizin; birden fazla yol verilebilir")
     parser.add_argument("-c", "--copy", nargs="*", type=Path, default=None, metavar="YOL",
-                        help="Kaynağı koru; video için <ad>_tr.mkv, ses için iki SRT üretir. Bir hedef dizin veya tek dosya için kaynak/çıktı yolu verilebilir.")
-    parser.add_argument("-o", "--output", type=Path, help="Tek girişte MKV çıktı yolu veya ses SRT'leri için dosya adı tabanı")
+                        help="Video girdilerinde kaynağı koruyup <ad>_tr.mkv üretir; ses girdileri her zaman yanına iki SRT yazar.")
+    parser.add_argument("-o", "--output", type=Path, help="Tek video girdisi için MKV çıktı yolu (ses girdileri için kullanılmaz)")
     parser.add_argument("-t", "--thread", type=int, default=1, metavar="SAYI", help="Aynı anda işlenecek video sayısı (varsayılan: 1)")
     parser.add_argument("-x", "--except", dest="excluded", nargs="+", type=Path, default=[], metavar="YOL", help="Atlanacak dosya veya dizinler")
     parser.add_argument("-e", "--english-exists", nargs="*", type=Path, default=None, metavar="DOSYA",
@@ -1242,14 +1242,12 @@ def main() -> int:
             parser.error("--copy kaynak dosyası -i/--input ile seçilenler arasında olmalı")
     outputs: list[Path] = []
     for source in sources:
-        if source in explicit_outputs:
+        if audio_only_sources[source]:
+            output = source
+        elif source in explicit_outputs:
             output = explicit_outputs[source]
         elif args.output:
             output = args.output.expanduser().resolve()
-        elif audio_only_sources[source] and copy_dir:
-            output = copy_dir / source.name
-        elif audio_only_sources[source]:
-            output = source
         elif copy_dir:
             output = copy_dir / f"{source.stem}_tr.mkv"
         elif args.copy is not None:
@@ -1261,8 +1259,7 @@ def main() -> int:
         if output.exists() and output != source and args.copy is None:
             parser.error(f"Çıktı yolu mevcut: {output}")
         outputs.append(output)
-    audio_output_bases = [output.with_suffix("") if output.suffix else output
-                          for source, output in zip(sources, outputs) if audio_only_sources[source]]
+    audio_output_bases = [source.with_suffix("") for source in sources if audio_only_sources[source]]
     if len(set(audio_output_bases)) != len(audio_output_bases):
         parser.error("Birden fazla ses girdisi aynı SRT çıktı adlarına yönlendiriliyor")
     if len(set(outputs)) != len(outputs):

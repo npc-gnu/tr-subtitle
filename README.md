@@ -89,7 +89,7 @@ Low/mid profillerinde `Helsinki-NLP/opus-mt-tc-big-en-tr` Q8_0 GGUF sürümüyle
 
 Varsayılan işlem kaynak dosyasını günceller. `-c/--copy` kaynak dosyayı korur ve `<ad>_tr.mkv` üretir; hedef dizin veya tek dosya için kaynak/çıktı çifti de verilebilir. `--output` tek dosyanın hedefini belirler.
 
-Yalnızca ses içeren girdilerde (ör. `.opus`, `.mp3`, `.flac`, `.m4a`, `.wav`) kapsayıcıya altyazı gömmek yerine iki SRT oluşturulur: `<ad>.<Kaynak dili>.srt` ve `<ad>.Turkish.srt` (İngilizce ses için `English`). Dosyalar varsayılan olarak ses dosyasının yanına yazılır; `--copy DİZİN` hedef dizini, `--output DOSYA` ise SRT adlarının tabanını seçer. `-i` ile video ve ses dosyaları birlikte verilebilir; her girdi uygun çıktı biçimini alır.
+Yalnızca ses içeren girdilerde (ör. `.opus`, `.mp3`, `.flac`, `.m4a`, `.wav`) kapsayıcıya altyazı gömmek yerine iki SRT oluşturulur: `<ad>.<Kaynak dili>.srt` ve `<ad>.Turkish.srt` (İngilizce ses için `English`). Bu dosyalar her zaman ses dosyasının yanına yazılır; ses girdileri için `-c` veya `--output` gerekmez ve kullanılmaz. `-i` ile video ve ses dosyaları birlikte verilebilir; video seçenekleri video girdilerine uygulanırken ses SRT'leri kendi girdilerinin yanında oluşur.
 
 Çeviri ilerlemesi her 3 altyazıda bir çıktı yanındaki `.tr-subtitle-progress.json` dosyasına kaydedilir. Aynı komutu yeniden çalıştırmak altyazı çıkarımını ve tamamlanmış çevirileri sürdürür; başarılı işlem sonunda kayıt silinir.
 
