@@ -24,3 +24,5 @@
 - Python compilation, CLI help, and `git diff --check` passed after the latest changes.
 - High-profile inference was manually verified on Arch Linux x86_64 with RX 550. Other desktop distributions and end-to-end processing of a full user video have not been verified here.
 - Git remote `origin` points to `git@github.com:npc-gnu/tr-subtitle.git`; this checkout is on `main` tracking `origin/main`.
+
+- Added CUDA, ROCm/HIP, and Vulkan high-profile whisper.cpp builds. `manage-ts.sh` auto-selects CUDA > ROCm/HIP > Vulkan from installed toolchains, allows `TR_SUBTITLE_GPU_BACKEND` override, saves the selected backend, and the runtime refuses silent CPU fallback unless the chosen GPU backend is logged. Ollama checks/messages are backend-neutral. README updated. CUDA/ROCm require matching hardware for runtime validation; existing RX 550/Vulkan setup is the locally verified path.

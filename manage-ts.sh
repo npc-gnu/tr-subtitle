@@ -12,6 +12,7 @@ whisper_cpp_bin="${whisper_cpp_source}/build/bin/whisper-cli"
 whisper_cpp_model="${model_dir}/ggml-large-v3-q5_0.bin"
 whisper_cpp_model_url="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin"
 whisper_cpp_model_sha1="e6e2ed78495d403bef4b7cff42ef4aaadcfea8de"
+gpu_backend=""
 model_url="https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF/resolve/main/opus-mt-tc-big-en-tr-q8_0.gguf"
 mkdir -p "$model_dir" "$config_dir"
 
@@ -181,15 +182,11 @@ install_opus() {
 install_high_translator() {
   local available_mb
   if "$is_termux"; then
-    echo "TranslateGemma high profili bu aşamada Termux'ta desteklenmiyor; Ollama Vulkan destekli Linux masaüstü gerekir." >&2
+    echo "TranslateGemma high profili bu aşamada Termux'ta desteklenmiyor; GPU destekli Ollama ile Linux masaüstü gerekir." >&2
     return 1
   fi
   if ! command -v ollama >/dev/null 2>&1; then
-    echo "Ollama bulunamadı. Arch'ta 'sudo pacman -S ollama ollama-vulkan' kurun." >&2
-    return 1
-  fi
-  if [[ -f /etc/arch-release ]] && ! pacman -Q ollama-vulkan >/dev/null 2>&1; then
-    echo "Ollama Vulkan backend'i kurulu değil. Arch'ta 'sudo pacman -S ollama-vulkan' kurup servisi yeniden başlatın." >&2
+    echo "Ollama bulunamadı. Ollama'yı CUDA, ROCm veya Vulkan GPU backend'lerinden biriyle kurun." >&2
     return 1
   fi
   if ! python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:11434/api/version", timeout=3)' >/dev/null 2>&1; then
@@ -212,14 +209,36 @@ install_high_translator() {
   echo "TranslateGemma Ollama model deposunda doğrulandı; GPU kullanımı ilk çeviride ayrıca denetlenecek."
 }
 
-install_high_whisper_vulkan() {
+select_whisper_gpu_backend() {
+  local requested="${TR_SUBTITLE_GPU_BACKEND:-auto}"
+  case "$requested" in
+    auto)
+      if command -v nvcc >/dev/null 2>&1; then gpu_backend=cuda
+      elif command -v hipcc >/dev/null 2>&1; then gpu_backend=rocm
+      elif command -v glslc >/dev/null 2>&1; then gpu_backend=vulkan
+      else
+        echo "CUDA (nvcc), ROCm (hipcc) veya Vulkan (glslc) geliştirme araçları bulunamadı." >&2
+        echo "GPU backend araçlarını kurun veya TR_SUBTITLE_GPU_BACKEND=cuda|rocm|vulkan seçin." >&2
+        return 1
+      fi
+      ;;
+    cuda) command -v nvcc >/dev/null 2>&1 || { echo "CUDA seçildi ancak nvcc bulunamadı." >&2; return 1; }; gpu_backend=cuda ;;
+    rocm) command -v hipcc >/dev/null 2>&1 || { echo "ROCm seçildi ancak hipcc bulunamadı." >&2; return 1; }; gpu_backend=rocm ;;
+    vulkan) command -v glslc >/dev/null 2>&1 || { echo "Vulkan seçildi ancak glslc bulunamadı." >&2; return 1; }; gpu_backend=vulkan ;;
+    *) echo "Geçersiz TR_SUBTITLE_GPU_BACKEND: $requested (auto|cuda|rocm|vulkan)." >&2; return 1 ;;
+  esac
+  echo "$gpu_backend"
+}
+
+install_high_whisper_gpu() {
   local available_mb
   if "$is_termux"; then
-    echo "Whisper Vulkan high profili Termux'ta desteklenmiyor; Linux masaüstü gerekir." >&2
+    echo "Whisper GPU high profili Termux'ta desteklenmiyor; Linux masaüstü gerekir." >&2
     return 1
   fi
-  for tool in git cmake glslc curl sha1sum; do
-    command -v "$tool" >/dev/null 2>&1 || { echo "Whisper Vulkan derlemesi için '$tool' gerekli." >&2; return 1; }
+  gpu_backend="$(select_whisper_gpu_backend)" || return 1
+  for tool in git cmake curl sha1sum; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "Whisper GPU derlemesi için '$tool' gerekli." >&2; return 1; }
   done
   available_mb="$(df -Pm "$model_dir" | awk 'NR == 2 {print $4}')"
   if [[ ! "$available_mb" =~ ^[0-9]+$ ]] || (( available_mb < 1800 )); then
@@ -233,11 +252,25 @@ install_high_whisper_vulkan() {
   else
     git -C "$whisper_cpp_source" submodule update --init --recursive --depth 1
   fi
+  local -a backend_options=(-DGGML_CUDA=OFF -DGGML_HIP=OFF -DGGML_VULKAN=OFF)
+  case "$gpu_backend" in
+    cuda) backend_options+=(-DGGML_CUDA=ON) ;;
+    rocm)
+      backend_options+=(-DGGML_HIP=ON)
+      if command -v rocminfo >/dev/null 2>&1; then
+        local amd_targets
+        amd_targets="$(rocminfo 2>/dev/null | grep -oE 'gfx[0-9a-z]+' | sort -u | paste -sd ';' - || true)"
+        [[ -z "$amd_targets" ]] || backend_options+=("-DAMDGPU_TARGETS=$amd_targets")
+      fi
+      ;;
+    vulkan) backend_options+=(-DGGML_VULKAN=ON) ;;
+  esac
+  echo "whisper.cpp $gpu_backend backend'i ile derleniyor…"
   cmake -S "$whisper_cpp_source" -B "${whisper_cpp_source}/build" \
-    -DGGML_VULKAN=1 -DCMAKE_BUILD_TYPE=Release
+    "${backend_options[@]}" -DCMAKE_BUILD_TYPE=Release
   cmake --build "${whisper_cpp_source}/build" --config Release \
     --parallel "$(nproc 2>/dev/null || echo 2)" --target whisper-cli
-  [[ -x "$whisper_cpp_bin" ]] || { echo "Whisper Vulkan çalıştırıcısı derlenemedi." >&2; return 1; }
+  [[ -x "$whisper_cpp_bin" ]] || { echo "Whisper GPU çalıştırıcısı derlenemedi." >&2; return 1; }
   if [[ ! -s "$whisper_cpp_model" ]] || [[ "$(sha1sum "$whisper_cpp_model" | awk '{print $1}')" != "$whisper_cpp_model_sha1" ]]; then
     echo "Whisper large-v3 Q5_0 modeli indiriliyor (yaklaşık 1.1 GB)…"
     curl -fL -C - --retry 3 --connect-timeout 30 "$whisper_cpp_model_url" -o "${whisper_cpp_model}.part"
@@ -245,7 +278,17 @@ install_high_whisper_vulkan() {
       || { rm -f "${whisper_cpp_model}.part"; echo "Whisper Q5_0 model özeti doğrulanamadı." >&2; return 1; }
     mv "${whisper_cpp_model}.part" "$whisper_cpp_model"
   fi
-  echo "Whisper large-v3 Q5_0 ve Vulkan çalıştırıcısı doğrulandı."
+  python3 - "$config_file" "$gpu_backend" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+try:
+    config = json.loads(path.read_text())
+except (OSError, ValueError):
+    config = {}
+config["gpu_backend"] = sys.argv[2]
+path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+PY
+  echo "Whisper large-v3 Q5_0 ve $gpu_backend çalıştırıcısı doğrulandı."
 }
 
 remove_profile() {
@@ -270,7 +313,7 @@ remove_profile() {
     done
   fi
   if [[ " $selected " == *" high "* ]]; then
-    read -r -p "Whisper Vulkan large-v3 Q5_0 modelini ve derlemesini de kaldır? [e/H] " answer
+    read -r -p "Whisper GPU large-v3 Q5_0 modelini ve derlemesini de kaldır? [e/H] " answer
     if [[ "$answer" =~ ^[Ee]$ ]]; then rm -rf "$whisper_cpp_source" "$whisper_cpp_model"; fi
   fi
   if [[ " $selected " == *" high "* ]] && command -v ollama >/dev/null 2>&1; then
@@ -316,7 +359,7 @@ install_profile_model() {
   echo "Profil $profile için Whisper $whisper_model hazırlanıyor…"
   if [[ "$profile" == "high" ]]; then
     install_high_translator
-    install_high_whisper_vulkan
+    install_high_whisper_gpu
     return
   fi
   if "$is_termux"; then
@@ -353,7 +396,9 @@ Kullanım: $0 [--menu | --install-profile low|mid|high | --remove]
 Parametresiz çalıştırma veya --menu etkileşimli menüyü açar.
 Menüden profilleri kurabilir, varsayılan profil/FFmpeg ayarlarını değiştirebilir,
 önbellekleri kaldırabilirsiniz. high profili Ollama TranslateGemma Q4_K_M ile
-Vulkan destekli whisper.cpp large-v3 Q5_0 modellerini kurar.
+CUDA, ROCm/HIP veya Vulkan destekli whisper.cpp large-v3 Q5_0 kurar.
+Backend otomatik seçilir (CUDA > ROCm > Vulkan); TR_SUBTITLE_GPU_BACKEND ile
+cuda, rocm ya da vulkan seçimini zorlayabilirsiniz.
 EOF
   exit 0
 fi
