@@ -273,6 +273,18 @@ def write_srt(path: Path, segments: list[dict[str, object]], texts: list[str] | 
             out.write(f"{i + 1}\n{srt_time(float(segment['start']))} --> {srt_time(float(segment['end']))}\n{text.strip()}\n\n")
 
 
+def write_srt_atomically(path: Path, segments: list[dict[str, object]], texts: list[str] | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=".tr-subtitle-", suffix=".srt", dir=path.parent)
+    os.close(fd)
+    temporary_path = Path(temporary_name)
+    try:
+        write_srt(temporary_path, segments, texts)
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 def srt_seconds(value: str) -> float:
     hours, minutes, seconds = value.replace(",", ".").split(":")
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
@@ -1002,10 +1014,14 @@ def _process_media(source: Path, args: argparse.Namespace, external_subtitle: Pa
     overall_progress.set_cue_total(len(segments))
 
     output.parent.mkdir(parents=True, exist_ok=True)
+    subtitle_base = source.with_suffix("")
+    saved_source_srt = subtitle_base.with_name(f"{subtitle_base.name}.{language_name}.srt")
     with tempfile.TemporaryDirectory(prefix="tr-subtitle-") as workdir:
         work = Path(workdir)
         original_srt, turkish_srt = work / "original.srt", work / "turkish.srt"
         write_srt(original_srt, segments)
+        write_srt_atomically(saved_source_srt, segments)
+        print(f"Kaynak altyazı diske kaydedildi: {saved_source_srt}", file=sys.stderr, flush=True)
         checkpoint_data.update(identity)
         checkpoint_data.update({"segments": segments, "detected_language": detected_language, "translated": translated})
         atomic_write_json(checkpoint, checkpoint_data)
@@ -1021,21 +1037,8 @@ def _process_media(source: Path, args: argparse.Namespace, external_subtitle: Pa
             output_base = source.with_suffix("")
             source_srt = output_base.with_name(f"{output_base.name}.{language_name}.srt")
             turkish_output = output_base.with_name(f"{output_base.name}.Turkish.srt")
-            source_srt.parent.mkdir(parents=True, exist_ok=True)
-            temporary_paths: list[Path] = []
-            try:
-                for final_path, contents in ((source_srt, original_srt), (turkish_output, turkish_srt)):
-                    fd, temporary_name = tempfile.mkstemp(prefix=".tr-subtitle-", suffix=".srt", dir=final_path.parent)
-                    os.close(fd)
-                    temporary_path = Path(temporary_name)
-                    temporary_paths.append(temporary_path)
-                    shutil.copyfile(contents, temporary_path)
-                for temporary_path, final_path in zip(temporary_paths, (source_srt, turkish_output)):
-                    os.replace(temporary_path, final_path)
-                checkpoint.unlink(missing_ok=True)
-            finally:
-                for temporary_path in temporary_paths:
-                    temporary_path.unlink(missing_ok=True)
+            write_srt_atomically(turkish_output, segments, translated)
+            checkpoint.unlink(missing_ok=True)
             print(f"Tamamlandı: {source.name} → {source_srt}, {turkish_output}", file=sys.stderr)
             return
 

@@ -31,3 +31,4 @@
 - Simplified audio-only outputs per user direction: SRTs always go beside the input audio, and `--copy` / `--output` are ignored for audio inputs. Mixed runs apply those options to video outputs only.
 
 - Added the `datacenter` profile: Whisper remains the same large-v3 Q5_0 whisper.cpp GPU path as `high`; translation uses Hugging Face `google/translategemma-27b-it` BF16 through the existing Transformers translation path. `manage-ts.sh` checks compatible PyTorch, installs Transformers/Accelerate, handles HF-authenticated model setup/removal, and profile selection/config accepts datacenter. Only code/docs were changed; model weights were neither downloaded nor tested as requested.
+- Source subtitles now save atomically beside the input as soon as extraction is complete, before any translation starts; English uses `<name>.English.srt`. The file remains if translation fails/interruption. (Requested follow-up.)
