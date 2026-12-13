@@ -144,7 +144,7 @@ def _transcribe_whisper_gpu_locked(source: Path, language: str | None, backend: 
             chunk_started = time.monotonic()
             print(f"{source.name}: Ses parçası {chunk_index + 1}/{chunk_count} ({format_duration(offset)}–"
                   f"{format_duration(offset + length)}).", file=sys.stderr, flush=True)
-            output_log = run_whisper_with_progress(command, source, chunk_started, progress_callback, length,
+            output_log = run_whisper_with_progress(command, source, backend, chunk_started, progress_callback, length,
                                                    chunk_index, chunk_count, started)
             backend_pattern = {"cuda": r"using .*CUDA.* backend", "rocm": r"using .*HIP.* backend|using .*ROCm.* backend",
                                "vulkan": r"using .*Vulkan.* backend"}[backend]
@@ -170,9 +170,9 @@ def _transcribe_whisper_gpu_locked(source: Path, language: str | None, backend: 
         return segments, language.split("-")[0] if language else "en"
 
 
-def run_whisper_with_progress(command: list[str], source: Path, started: float, progress_callback=None,
-                              media_duration: float = 0.0, chunk_index: int = 0, chunk_count: int = 1,
-                              pipeline_started: float | None = None) -> str:
+def run_whisper_with_progress(command: list[str], source: Path, expected_backend: str, started: float,
+                              progress_callback=None, media_duration: float = 0.0, chunk_index: int = 0,
+                              chunk_count: int = 1, pipeline_started: float | None = None) -> str:
     """Stream whisper.cpp output so its native progress updates reach the terminal."""
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -182,6 +182,10 @@ def run_whisper_with_progress(command: list[str], source: Path, started: float, 
 
     output_lines: list[str] = []
     progress_re = re.compile(r"progress\s*=\s*(\d{1,3})%", re.IGNORECASE)
+    backend_patterns = {"cuda": r"using .*CUDA.* backend", "rocm": r"using .*HIP.* backend|using .*ROCm.* backend",
+                        "vulkan": r"using .*Vulkan.* backend"}
+    expected_backend_re = backend_patterns[expected_backend]
+    any_gpu_backend_re = re.compile(r"using .*(?:CUDA|HIP|ROCm|Vulkan).* backend", re.IGNORECASE)
     assert process.stdout is not None
     try:
         for line in process.stdout:
@@ -195,8 +199,20 @@ def run_whisper_with_progress(command: list[str], source: Path, started: float, 
                 overall_percent = (chunk_index + percent / 100) / chunk_count * 100
                 if progress_callback:
                     progress_callback("Altyazı çıkarımı", overall_percent, eta)
-            elif re.search(r"using .*(?:CUDA|HIP|ROCm|Vulkan).* backend", line, re.IGNORECASE):
+            elif any_gpu_backend_re.search(line):
+                if not expected_backend_re.search(line):
+                    output_log = "".join(output_lines)
+                    process.kill()
+                    process.wait()
+                    raise RuntimeError(f"whisper.cpp beklenen {expected_backend.upper()} yerine farklı GPU backend'i başlattı; "
+                                       f"işlem güvenlik için durduruldu. Ayrıntı: {output_log[-1200:]}")
                 print(f"{source.name}: {line.strip()}", file=sys.stderr, flush=True)
+            elif "no GPU found" in line.lower():
+                output_log = "".join(output_lines)
+                process.kill()
+                process.wait()
+                raise RuntimeError(f"whisper.cpp {expected_backend.upper()} GPU aygıtı bulamadı; CPU'da uzun işlem başlatılmadı. "
+                                   f"Ayrıntı: {(output_log + line)[-1200:]}")
             elif "processing '" in line:
                 print(f"{source.name}: {line.strip()}", file=sys.stderr, flush=True)
             elif "failed to encode" in line.lower() or "encoder_begin_callback" in line:
