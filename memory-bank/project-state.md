@@ -32,6 +32,7 @@ Desktop x86_64 paths are implemented, including CPU compute-type detection and C
 ## CLI capabilities
 
 - Batch video/audio inputs and directories, worker count, exclusions, external/embedded English subtitles, and per-run FFmpeg options.
+- Audio-only inputs are detected from FFprobe streams. They produce separate `<name>.<source-language>.srt` and `<name>.Turkish.srt` files rather than an MKV; `--copy DIR` selects the sidecar destination directory, and `--output PATH` sets the filename base. Mixed audio/video batches are supported.
 - Default interactive MKV subtitle manager and scriptable `--mkv-action` operations. Scriptable actions take one or more files/directories through `-i`; directory inputs recurse over supported media extensions. `--mkv-action remove -i . --mkv-subtitle all` removes every subtitle stream from each matching file (a trailing `all` after `-i` is also accepted). Interactive rename accepts multiple global stream numbers such as `3 4` and asks for metadata for each.
 - Low/mid/high profile selection with `-p`/`--profiles`.
 - High-profile whisper.cpp GPU choice is persisted as `gpu_backend` (`cuda`, `rocm`, or `vulkan`) by `manage-ts.sh`; `--gpu-backend` can override it for one run. Setup auto-selects CUDA > ROCm/HIP > Vulkan according to installed toolchains, or can be forced with `TR_SUBTITLE_GPU_BACKEND`. The runtime checks whisper.cpp startup output for the requested backend. Ollama GPU usage is checked through its vendor-neutral VRAM report.

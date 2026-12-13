@@ -898,18 +898,19 @@ MEDIA_EXTENSIONS = {".3g2", ".3gp", ".aac", ".aiff", ".alac", ".amr", ".ape", ".
                     ".mxf", ".ogg", ".opus", ".ts", ".vob", ".wav", ".webm", ".wma", ".wmv"}
 
 
-def process_video(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path) -> None:
+def process_media(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path,
+                  audio_only: bool) -> None:
     process_started = time.monotonic()
     overall_progress = OverallProgress(source, 1, process_started)
     overall_progress.show_tps = args.show_tps
     try:
-        _process_video(source, args, external_subtitle, output, overall_progress)
+        _process_media(source, args, external_subtitle, output, audio_only, overall_progress)
     finally:
         overall_progress.close_line()
 
 
-def _process_video(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path,
-                   overall_progress: OverallProgress) -> None:
+def _process_media(source: Path, args: argparse.Namespace, external_subtitle: Path | None, output: Path,
+                   audio_only: bool, overall_progress: OverallProgress) -> None:
     checkpoint = output.with_name(output.name + ".tr-subtitle-progress.json")
     stat = source.stat()
     model_value = args.translation_model
@@ -1013,6 +1014,28 @@ def _process_video(source: Path, args: argparse.Namespace, external_subtitle: Pa
                                checkpoint_data, translated, translation_progress)
         write_srt(turkish_srt, segments, translated)
 
+        if audio_only:
+            output_base = output.with_suffix("") if output.suffix else output
+            source_srt = output_base.with_name(f"{output_base.name}.{language_name}.srt")
+            turkish_output = output_base.with_name(f"{output_base.name}.Turkish.srt")
+            source_srt.parent.mkdir(parents=True, exist_ok=True)
+            temporary_paths: list[Path] = []
+            try:
+                for final_path, contents in ((source_srt, original_srt), (turkish_output, turkish_srt)):
+                    fd, temporary_name = tempfile.mkstemp(prefix=".tr-subtitle-", suffix=".srt", dir=final_path.parent)
+                    os.close(fd)
+                    temporary_path = Path(temporary_name)
+                    temporary_paths.append(temporary_path)
+                    shutil.copyfile(contents, temporary_path)
+                for temporary_path, final_path in zip(temporary_paths, (source_srt, turkish_output)):
+                    os.replace(temporary_path, final_path)
+                checkpoint.unlink(missing_ok=True)
+            finally:
+                for temporary_path in temporary_paths:
+                    temporary_path.unlink(missing_ok=True)
+            print(f"Tamamlandı: {source.name} → {source_srt}, {turkish_output}", file=sys.stderr)
+            return
+
         fd, temp_name = tempfile.mkstemp(prefix=".tr-subtitle-", suffix=".mkv", dir=output.parent)
         os.close(fd)
         temp_output = Path(temp_name)
@@ -1046,6 +1069,19 @@ def collect_inputs(values: list[Path], include_translated: bool = False) -> list
     return sorted(found)
 
 
+def media_has_video(path: Path) -> bool:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:stream_disposition=attached_pic",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if result.returncode:
+        raise RuntimeError(f"Medya akışları okunamadı ({path}): {result.stderr.strip()}")
+    streams = json.loads(result.stdout).get("streams", [])
+    return any(stream.get("codec_type") == "video"
+               and int(stream.get("disposition", {}).get("attached_pic", 0)) == 0 for stream in streams)
+
+
 def main() -> int:
     saved_config = load_profile_config()
     configured_profile = str(saved_config.get("profile", "mid"))
@@ -1054,11 +1090,11 @@ def main() -> int:
     configured_ffmpeg = saved_config.get("ffmpeg_args", [])
     if not isinstance(configured_ffmpeg, list) or not all(isinstance(item, str) for item in configured_ffmpeg):
         configured_ffmpeg = []
-    parser = argparse.ArgumentParser(prog="tr-subtitle", description="Yerel Whisper ve profil tabanlı çeviriyle video/ses dosyalarına Türkçe altyazı ekler.")
+    parser = argparse.ArgumentParser(prog="tr-subtitle", description="Yerel Whisper ve profil tabanlı çeviriyle videolara altyazı ekler veya ses dosyaları için SRT üretir.")
     parser.add_argument("-i", "--input", nargs="+", type=Path, metavar="YOL", help="İşlenecek dosya veya dizin; birden fazla yol verilebilir")
     parser.add_argument("-c", "--copy", nargs="*", type=Path, default=None, metavar="YOL",
-                        help="Kaynağı koru; boş bırakılırsa <ad>_tr.mkv oluşturun. Bir hedef dizin veya tek dosya için kaynak ve çıktı yolu verilebilir.")
-    parser.add_argument("-o", "--output", type=Path, help="Tek dosya için çıktı MKV yolu")
+                        help="Kaynağı koru; video için <ad>_tr.mkv, ses için iki SRT üretir. Bir hedef dizin veya tek dosya için kaynak/çıktı yolu verilebilir.")
+    parser.add_argument("-o", "--output", type=Path, help="Tek girişte MKV çıktı yolu veya ses SRT'leri için dosya adı tabanı")
     parser.add_argument("-t", "--thread", type=int, default=1, metavar="SAYI", help="Aynı anda işlenecek video sayısı (varsayılan: 1)")
     parser.add_argument("-x", "--except", dest="excluded", nargs="+", type=Path, default=[], metavar="YOL", help="Atlanacak dosya veya dizinler")
     parser.add_argument("-e", "--english-exists", nargs="*", type=Path, default=None, metavar="DOSYA",
@@ -1163,6 +1199,12 @@ def main() -> int:
     sources = [source for source in sources if not any(source == item or item.is_dir() and source.is_relative_to(item) for item in exclusions)]
     if not sources:
         parser.error("İşlenecek video/ses dosyası bulunamadı")
+    if not shutil.which("ffprobe"):
+        parser.error("Ses/video akışlarını ayırt etmek için ffprobe bulunamadı")
+    try:
+        audio_only_sources = {source: not media_has_video(source) for source in sources}
+    except (OSError, RuntimeError, ValueError) as exc:
+        parser.error(str(exc))
     if args.output and len(sources) != 1:
         parser.error("--output yalnızca tek giriş dosyası seçildiğinde kullanılabilir")
     if args.english_exists is not None:
@@ -1204,17 +1246,25 @@ def main() -> int:
             output = explicit_outputs[source]
         elif args.output:
             output = args.output.expanduser().resolve()
+        elif audio_only_sources[source] and copy_dir:
+            output = copy_dir / source.name
+        elif audio_only_sources[source]:
+            output = source
         elif copy_dir:
             output = copy_dir / f"{source.stem}_tr.mkv"
         elif args.copy is not None:
             output = source.with_name(f"{source.stem}_tr.mkv")
         else:
             output = source
-        if output == source and args.copy is not None:
+        if output == source and args.copy is not None and not audio_only_sources[source]:
             parser.error(f"Kaynak dosya hedef olarak kullanılamaz: {source}")
         if output.exists() and output != source and args.copy is None:
             parser.error(f"Çıktı yolu mevcut: {output}")
         outputs.append(output)
+    audio_output_bases = [output.with_suffix("") if output.suffix else output
+                          for source, output in zip(sources, outputs) if audio_only_sources[source]]
+    if len(set(audio_output_bases)) != len(audio_output_bases):
+        parser.error("Birden fazla ses girdisi aynı SRT çıktı adlarına yönlendiriliyor")
     if len(set(outputs)) != len(outputs):
         parser.error("Birden fazla giriş aynı çıktı dosyasına yönlendiriliyor")
     failures = 0
@@ -1234,7 +1284,8 @@ def main() -> int:
                     log.flush()
 
     with ThreadPoolExecutor(max_workers=args.thread) as executor:
-        futures = {executor.submit(process_video, source, args, subtitle_map.get(source), output): source
+        futures = {executor.submit(process_media, source, args, subtitle_map.get(source), output,
+                                   audio_only_sources[source]): source
                    for source, output in zip(sources, outputs)}
         for future in as_completed(futures):
             source = futures[future]
