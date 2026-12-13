@@ -1,6 +1,6 @@
 # tr-subtitle
 
-Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çevirir ve iki altyazı izini FFmpeg ile MKV dosyasına ekler. `low`/`mid` profilleri OPUS-MT, `high` profili whisper.cpp ile Whisper large-v3 Q5_0 ve Ollama üzerinden TranslateGemma 12B Q4_K_M kullanır. High profil CUDA, ROCm/HIP veya Vulkan GPU backend’ini kullanır. Model dosyaları ilk kurulumda indirilir; medya içeriği çevrimdışı işlenir.
+Whisper ile yerel altyazı çıkarır, İngilizce altyazıyı Türkçeye çevirir ve iki altyazı izini FFmpeg ile MKV dosyasına ekler. `low`/`mid` profilleri OPUS-MT, `high` profili TranslateGemma 12B Q4_K_M, `datacenter` profili Hugging Face TranslateGemma 27B kullanır. High ve datacenter, Whisper large-v3 Q5_0 için aynı whisper.cpp GPU backend’lerini kullanır. Model dosyaları ilk kurulumda indirilir; medya içeriği çevrimdışı işlenir.
 
 ## Desteklenen sistemler
 
@@ -23,7 +23,7 @@ source .venv/bin/activate
 ./manage-ts.sh
 ```
 
-`manage-ts.sh`, Python bağımlılıklarını sanal ortama kurar, CrispASR'ı derleyip `~/.local/bin/crispasr` konumuna yerleştirir ve seçtiğiniz Whisper profillerini hazırlar. High profili Ollama TranslateGemma Q4_K_M modelini indirir, whisper.cpp'yi algılanan GPU backend’iyle derler ve large-v3 Q5_0 modelini kurar. Otomatik öncelik CUDA, ROCm/HIP, Vulkan şeklindedir. Kurulumda `TR_SUBTITLE_GPU_BACKEND=cuda`, `rocm` veya `vulkan` ile seçim yapılabilir. CUDA için CUDA Toolkit/`nvcc`, ROCm için HIP SDK/`hipcc`, Vulkan için Vulkan SDK/`glslc` gereklidir. Daha önce Git LFS ile indirilmiş orijinal TranslateGemma safetensors klasörü high çalışma zamanı için gerekli değildir; Q4 Ollama modeli kullanılır. Safetensors checkout'u ve `.git/lfs/objects` birlikte yaklaşık 45 GB yer kaplayabilir. Uygulama CrispASR'ı PATH üzerinde ya da bu kurulum konumunda bulur. Yeni terminal açınca da kullanmak için her oturumda sanal ortamı etkinleştirin. Model yönetimi için `curl` veya `wget` gereklidir.
+`manage-ts.sh`, Python bağımlılıklarını sanal ortama kurar, CrispASR'ı derleyip `~/.local/bin/crispasr` konumuna yerleştirir ve seçtiğiniz Whisper profillerini hazırlar. High profili Ollama TranslateGemma Q4_K_M modelini; datacenter profili Transformers üzerinden TranslateGemma 27B BF16 modelini kurar. İki profil de whisper.cpp'yi algılanan GPU backend’iyle derler ve aynı large-v3 Q5_0 modelini kullanır. Otomatik öncelik CUDA, ROCm/HIP, Vulkan şeklindedir. Kurulumda `TR_SUBTITLE_GPU_BACKEND=cuda`, `rocm` veya `vulkan` ile seçim yapılabilir. CUDA için CUDA Toolkit/`nvcc`, ROCm için HIP SDK/`hipcc`, Vulkan için Vulkan SDK/`glslc` gereklidir. Datacenter profili için ayrıca donanıma uygun PyTorch (CUDA/ROCm), Transformers ve Accelerate gerekir. Uygulama CrispASR'ı PATH üzerinde ya da bu kurulum konumunda bulur. Yeni terminal açınca da kullanmak için her oturumda sanal ortamı etkinleştirin. Model yönetimi için `curl` veya `wget` gereklidir.
 
 Arch Linux'ta sistem araçlarını `sudo pacman -S python python-pip ffmpeg curl cmake git git-lfs base-devel ollama` ile kurun, ardından yukarıdaki sanal ortam adımlarını uygulayın. GPU markanıza göre Ollama için CUDA, ROCm veya Vulkan runtime/backend paketini ve whisper.cpp derlemesi için ilgili SDK/toolkit’i kurun. Vulkan kullanan AMD/Intel GPU’larda sistem servisine GPU erişimi vermek için:
 
@@ -56,8 +56,11 @@ Yönetici eksik Termux paketlerini ve Python bağımlılıklarını kurar, Crisp
 | `low` | `base` | OPUS-MT |
 | `mid` (varsayılan) | `medium` | OPUS-MT |
 | `high` | `large-v3` Q5_0 (CUDA, ROCm/HIP veya Vulkan GPU) | TranslateGemma 12B Q4_K_M (Ollama GPU backend’i) |
+| `datacenter` | `large-v3` Q5_0 (high ile aynı GPU backend’i) | TranslateGemma 27B BF16 (Transformers, `device_map=auto`) |
 
 `high` kurulumu Ollama'dan `translategemma:12b-it-q4_K_M` modelini, whisper.cpp kaynak kodunu ve Whisper `large-v3` Q5_0 GGML modelini indirir. whisper.cpp CUDA > ROCm/HIP > Vulkan araç önceliğiyle backend seçer; `TR_SUBTITLE_GPU_BACKEND` ile sabitlenebilir. Ollama servisi uygun GPU backend’iyle önceden çalışıyor olmalıdır. Uygulama her çeviri isteğinde Ollama'nın GPU bellek raporunu kontrol eder; GPU belleği kullanılmıyorsa high işlemini hata ile durdurur, sessizce CPU'da sürdürmez. Whisper seçilen GPU backend’ini açtığını doğrular; `--gpu-backend cuda|rocm|vulkan` çalıştırma anında ayarı geçersiz kılabilir ve o backend ile derlenmiş bir binary gerektirir. İki model aynı anda VRAM’de tutulmaz.
+
+`datacenter` kurulumu `google/translategemma-27b-it` modelini yaklaşık 55 GB BF16 ağırlıkla `~/.local/share/tr-subtitle/translategemma-27b-it` dizinine indirir; Hugging Face hesabında Gemma kullanım koşullarını kabul edip `hf auth login` ile giriş yapın. Model `device_map=auto` ile görünür hızlandırıcılara dağıtılır. Datacenter profilini kurmak için önce makineye uygun CUDA/ROCm PyTorch'u kurun, sonra `./manage-ts.sh --install-profile datacenter` çalıştırın. Bu profil RX 550 gibi düşük VRAM'li kartlar için değildir.
 
 Varsayılan profili uygulamada anlık olarak değiştirebilirsiniz:
 
@@ -66,11 +69,11 @@ Varsayılan profili uygulamada anlık olarak değiştirebilirsiniz:
 ./tr-subtitle --profiles mid -i video.mkv --copy
 ```
 
-`./tr-subtitle --configure` uygulama içinden de varsayılan profili ve FFmpeg seçeneklerini kaydeder. Ayarlar `~/.config/tr-subtitle/config.json` dosyasındadır. Yönetici menüsünde boş FFmpeg girişi mevcut ayarları korur, `-` ise temizler. `manage-ts.sh --remove` kaldırma menüsünü açar; OPUS ve Whisper dosyaları için ayrı onay ister. `manage-ts.sh --install-profile low|mid|high` menüsüz kurulum sağlar.
+`./tr-subtitle --configure` uygulama içinden de varsayılan profili ve FFmpeg seçeneklerini kaydeder. Ayarlar `~/.config/tr-subtitle/config.json` dosyasındadır. Yönetici menüsünde boş FFmpeg girişi mevcut ayarları korur, `-` ise temizler. `manage-ts.sh --remove` kaldırma menüsünü açar; model dosyaları için ayrı onay ister. `manage-ts.sh --install-profile low|mid|high|datacenter` menüsüz kurulum sağlar.
 
 ## Çeviri modeli
 
-Low/mid profillerinde `Helsinki-NLP/opus-mt-tc-big-en-tr` Q8_0 GGUF sürümüyle (yaklaşık 250 MB), high profilinde Whisper `large-v3` Q5_0 whisper.cpp CUDA, ROCm/HIP veya Vulkan ile ekran kartında çözümleme yapar ve TranslateGemma 12B Q4_K_M Ollama’nın uygun GPU backend’iyle altyazı satırlarını ayrı ayrı çevirir. [OPUS model kartı](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-tr), [GGUF deposu](https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF), [TranslateGemma model kartı](https://huggingface.co/google/translategemma-12b-it), [Ollama TranslateGemma](https://ollama.com/library/translategemma), [whisper.cpp GPU backend’leri](https://github.com/ggml-org/whisper.cpp).
+Low/mid profillerinde `Helsinki-NLP/opus-mt-tc-big-en-tr` Q8_0 GGUF sürümüyle (yaklaşık 250 MB), high profilinde TranslateGemma 12B Q4_K_M Ollama ile, datacenter profilinde TranslateGemma 27B BF16 Hugging Face Transformers ile altyazı satırlarını ayrı ayrı çevirir. High ve datacenter Whisper `large-v3` Q5_0 modelini whisper.cpp CUDA, ROCm/HIP veya Vulkan ile çalıştırır. [OPUS model kartı](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-tr), [GGUF deposu](https://huggingface.co/cstr/opus-mt-tc-big-en-tr-GGUF), [TranslateGemma 12B](https://huggingface.co/google/translategemma-12b-it), [TranslateGemma 27B](https://huggingface.co/google/translategemma-27b-it), [Ollama TranslateGemma](https://ollama.com/library/translategemma), [whisper.cpp GPU backend’leri](https://github.com/ggml-org/whisper.cpp).
 
 ## Kullanım
 
@@ -130,4 +133,4 @@ bash -n manage-ts.sh
 ./tr-subtitle --help
 ```
 
-Gerçek medya işleme için `ffmpeg`, `ffprobe`, faster-whisper (low/mid), CrispASR ve OPUS GGUF gerekir. High profil ayrıca GPU destekli Ollama, TranslateGemma Q4_K_M ve seçili CUDA/ROCm/Vulkan whisper.cpp large-v3 Q5_0 dosyalarını kullanır. Arch Linux x86_64 + RX 550 üzerinde high modellerinin GPU çalışması kısa örneklerle doğrulandı; başka dağıtımlar ve uzun tam video akışı ayrıca denenmelidir. Modelleri, sanal ortamları ve medya/test çıktılarını Git'e eklemeyin.
+Gerçek medya işleme için `ffmpeg`, `ffprobe`, faster-whisper (low/mid), CrispASR ve OPUS GGUF gerekir. High profil GPU destekli Ollama, TranslateGemma Q4_K_M ve seçili CUDA/ROCm/Vulkan whisper.cpp large-v3 Q5_0 dosyalarını; datacenter profil Transformers/Accelerate ile TranslateGemma 27B BF16 modelini ve aynı whisper.cpp large-v3 dosyalarını kullanır. Arch Linux x86_64 + RX 550 üzerinde high modellerinin GPU çalışması kısa örneklerle doğrulandı; başka dağıtımlar ve uzun tam video akışı ayrıca denenmelidir. Modelleri, sanal ortamları ve medya/test çıktılarını Git'e eklemeyin.

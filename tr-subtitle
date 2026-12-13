@@ -24,6 +24,7 @@ from pathlib import Path
 
 DEFAULT_TRANSLATION_MODEL = Path.home() / ".local/share/tr-subtitle/opus-mt-tc-big-en-tr-q8_0.gguf"
 DEFAULT_HIGH_TRANSLATION_MODEL = "ollama:translategemma:12b-it-q4_K_M"
+DEFAULT_DATACENTER_TRANSLATION_MODEL = Path.home() / ".local/share/tr-subtitle/translategemma-27b-it"
 DEFAULT_WHISPER_CPP_MODEL = Path.home() / ".local/share/tr-subtitle/ggml-large-v3-q5_0.bin"
 WHISPER_CPP_BINARY = Path.home() / ".local/share/tr-subtitle/whisper.cpp/build/bin/whisper-cli"
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
@@ -32,6 +33,7 @@ PROFILES = {
     "low": {"whisper": "base", "translation": "opus"},
     "mid": {"whisper": "medium", "translation": "opus"},
     "high": {"whisper": "large-v3", "translation": "translategemma"},
+    "datacenter": {"whisper": "large-v3", "translation": "translategemma-27b"},
 }
 WHISPER_MODEL_LOAD_LOCK = threading.Lock()
 HIGH_GPU_LOCK = threading.RLock()
@@ -106,10 +108,11 @@ def transcribe_whisper_gpu(source: Path, language: str | None, backend: str, pro
 
 def _transcribe_whisper_gpu_locked(source: Path, language: str | None, backend: str, progress_callback=None) -> tuple[list[dict[str, object]], str]:
     if not WHISPER_CPP_BINARY.is_file() or not DEFAULT_WHISPER_CPP_MODEL.is_file():
-        raise RuntimeError(f"Whisper {backend} large-v3 modeli/çalıştırıcısı eksik; ./manage-ts.sh --install-profile high ile yeniden kurun.")
+        raise RuntimeError(f"Whisper {backend} large-v3 modeli/çalıştırıcısı eksik; ./manage-ts.sh --install-profile high veya datacenter ile yeniden kurun.")
     # Free VRAM held by translation from a prior input before loading Whisper.
-    subprocess.run(["ollama", "stop", "translategemma:12b-it-q4_K_M"],
-                   capture_output=True, text=True, timeout=60, check=False)
+    if shutil.which("ollama"):
+        subprocess.run(["ollama", "stop", "translategemma:12b-it-q4_K_M"],
+                       capture_output=True, text=True, timeout=60, check=False)
     with tempfile.TemporaryDirectory(prefix=f"tr-subtitle-whisper-{backend}-") as directory:
         work = Path(directory)
         duration_probe = subprocess.run(
@@ -498,14 +501,14 @@ def translate_gemma(segments: list[dict[str, object]], model: Path, source_langu
                     save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
                     translated: list[str], progress_callback=None) -> list[str]:
     if source_language.lower() not in {"english", "en"}:
-        raise RuntimeError("TranslateGemma yüksek profili İngilizce kaynak altyazı için ayarlandı; --language en belirtin.")
+        raise RuntimeError("TranslateGemma profilleri İngilizce kaynak altyazı için ayarlandı; --language en belirtin.")
     if not (model / "config.json").is_file():
-        raise RuntimeError(f"TranslateGemma modeli bulunamadı: {model}. ./manage-ts.sh ile high profilini kurun.")
+        raise RuntimeError(f"TranslateGemma modeli bulunamadı: {model}. ./manage-ts.sh --install-profile datacenter ile kurun.")
     try:
         import torch
         from transformers import AutoModelForImageTextToText, AutoProcessor
     except ImportError as exc:
-        raise RuntimeError("TranslateGemma için torch ve transformers eksik; ./manage-ts.sh high profilini tekrar kurun.") from exc
+        raise RuntimeError("TranslateGemma için torch, transformers ve accelerate eksik; ./manage-ts.sh --install-profile datacenter çalıştırın.") from exc
     processor = AutoProcessor.from_pretrained(model, local_files_only=True)
     translator = AutoModelForImageTextToText.from_pretrained(model, device_map="auto", torch_dtype="auto", local_files_only=True)
     try:
@@ -556,7 +559,7 @@ def _translate_gemma_ollama_locked(segments: list[dict[str, object]], model: str
                                    save_every: int, checkpoint: Path, checkpoint_data: dict[str, object],
                                    translated: list[str], progress_callback=None) -> list[str]:
     if source_language.lower() not in {"english", "en"}:
-        raise RuntimeError("TranslateGemma high profili İngilizce kaynak için ayarlı; --language en belirtin.")
+        raise RuntimeError("TranslateGemma profilleri İngilizce kaynak için ayarlı; --language en belirtin.")
     try:
         installed = ollama_request("/api/tags").get("models", [])
     except RuntimeError:
@@ -920,7 +923,7 @@ def _process_media(source: Path, args: argparse.Namespace, external_subtitle: Pa
     else:
         model_path = Path(model_value).expanduser().resolve()
         model_stat = model_path.stat() if model_path.is_file() else None
-    whisper_backend = (f"whisper.cpp-{args.gpu_backend}-q5_0" if args.profiles == "high" and args.whisper_model == "large-v3"
+    whisper_backend = (f"whisper.cpp-{args.gpu_backend}-q5_0" if args.profiles in {"high", "datacenter"} and args.whisper_model == "large-v3"
                       else "faster-whisper-cpu")
     subtitle_stat = external_subtitle.stat() if external_subtitle else None
     identity = {"source": str(source), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
@@ -1133,9 +1136,9 @@ def main() -> int:
         current_profile = str(current.get("profile", "mid"))
         if current_profile not in PROFILES:
             current_profile = "mid"
-        selected_profile = input(f"Varsayılan profil [low/mid/high] ({current_profile}): ").strip().lower() or current_profile
+        selected_profile = input(f"Varsayılan profil [low/mid/high/datacenter] ({current_profile}): ").strip().lower() or current_profile
         if selected_profile not in PROFILES:
-            parser.error("Profil low, mid veya high olmalı")
+            parser.error("Profil low, mid, high veya datacenter olmalı")
         current_ffmpeg = current.get("ffmpeg_args", [])
         ffmpeg_text = " ".join(current_ffmpeg) if isinstance(current_ffmpeg, list) else ""
         selected_ffmpeg = input(f"Her zaman kullanılacak FFmpeg parametreleri ({ffmpeg_text}): ").strip()
@@ -1176,7 +1179,12 @@ def main() -> int:
     profile = PROFILES[args.profiles]
     args.whisper_model = args.whisper_model or str(profile["whisper"])
     if args.translation_model is None:
-        args.translation_model = DEFAULT_HIGH_TRANSLATION_MODEL if profile["translation"] == "translategemma" else DEFAULT_TRANSLATION_MODEL
+        if profile["translation"] == "translategemma":
+            args.translation_model = DEFAULT_HIGH_TRANSLATION_MODEL
+        elif profile["translation"] == "translategemma-27b":
+            args.translation_model = DEFAULT_DATACENTER_TRANSLATION_MODEL
+        else:
+            args.translation_model = DEFAULT_TRANSLATION_MODEL
 
     if args.thread < 1:
         parser.error("--thread en az 1 olmalı")

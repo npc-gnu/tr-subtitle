@@ -7,6 +7,8 @@ config_dir="${HOME}/.config/tr-subtitle"
 config_file="${config_dir}/config.json"
 model_file="${model_dir}/opus-mt-tc-big-en-tr-q8_0.gguf"
 high_ollama_model="translategemma:12b-it-q4_K_M"
+datacenter_model_dir="${model_dir}/translategemma-27b-it"
+datacenter_hf_model="google/translategemma-27b-it"
 whisper_cpp_source="${model_dir}/whisper.cpp"
 whisper_cpp_bin="${whisper_cpp_source}/build/bin/whisper-cli"
 whisper_cpp_model="${model_dir}/ggml-large-v3-q5_0.bin"
@@ -29,7 +31,7 @@ try:
     profile = value.get("profile", "mid")
 except (OSError, ValueError):
     profile = "mid"
-print(profile if profile in {"low", "mid", "high"} else "mid")
+print(profile if profile in {"low", "mid", "high", "datacenter"} else "mid")
 PY
 }
 
@@ -50,17 +52,17 @@ PY
 select_profiles() {
   local current selected
   current="$(get_profile)"
-  echo "İndirilecek profilleri seçin (low, mid, high; boş = kurulum profili):" >&2
+  echo "İndirilecek profilleri seçin (low, mid, high, datacenter; boş = kurulum profili):" >&2
   read -r -p "Profiller [$current]: " selected
   selected="${selected//,/ }"
   local profile
   for profile in $selected; do
-    case "$profile" in low|mid|high) ;; *) echo "Bilinmeyen profil: $profile" >&2; return 1 ;; esac
+    case "$profile" in low|mid|high|datacenter) ;; *) echo "Bilinmeyen profil: $profile" >&2; return 1 ;; esac
   done
   if [[ -z "$selected" && ! -s "$model_file" ]]; then selected="$current"; fi
   read -r -p "Varsayılan profil [$current]: " current
   current="${current:-$(get_profile)}"
-  case "$current" in low|mid|high) save_profile "$current" ;; *) echo "Geçersiz varsayılan profil." >&2; return 1 ;; esac
+  case "$current" in low|mid|high|datacenter) save_profile "$current" ;; *) echo "Geçersiz varsayılan profil." >&2; return 1 ;; esac
   read -r -p "Her zaman kullanılacak FFmpeg parametreleri (boş = koru, - = temizle): " ffmpeg_args
   if [[ "$ffmpeg_args" == "-" ]]; then
     python - "$config_file" <<'PY'
@@ -82,9 +84,9 @@ PY
 configure_defaults() {
   local current ffmpeg_args existing
   current="$(get_profile)"
-  read -r -p "Varsayılan profil [low/mid/high] ($current): " selected_default
+  read -r -p "Varsayılan profil [low/mid/high/datacenter] ($current): " selected_default
   selected_default="${selected_default:-$current}"
-  case "$selected_default" in low|mid|high) save_profile "$selected_default";; *) echo "Geçersiz profil." >&2; return 1;; esac
+  case "$selected_default" in low|mid|high|datacenter) save_profile "$selected_default";; *) echo "Geçersiz profil." >&2; return 1;; esac
   existing="$(python - "$config_file" <<'PY'
 import json, pathlib, sys
 try:
@@ -209,6 +211,45 @@ install_high_translator() {
   echo "TranslateGemma Ollama model deposunda doğrulandı; GPU kullanımı ilk çeviride ayrıca denetlenecek."
 }
 
+install_datacenter_translator() {
+  local available_mb
+  if "$is_termux"; then
+    echo "TranslateGemma 27B datacenter profili Termux'ta desteklenmiyor; CUDA/ROCm destekli Linux masaüstü gerekir." >&2
+    return 1
+  fi
+  if ! python3 -c 'import torch' >/dev/null 2>&1; then
+    echo "Datacenter profili için uygun donanıma göre CUDA veya ROCm destekli PyTorch kurulmalı; ardından kurulumu yeniden çalıştırın." >&2
+    return 1
+  fi
+  if ! python3 -c 'import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)' >/dev/null 2>&1; then
+    echo "PyTorch şu anda kullanılabilir bir CUDA/ROCm GPU görmüyor; GPU'lu PyTorch ortamını etkinleştirip kurulumu yeniden çalıştırın." >&2
+    return 1
+  fi
+  python3 -m pip install 'transformers>=4.50,<6' 'accelerate>=1' huggingface_hub
+  available_mb="$(df -Pm "$model_dir" | awk 'NR == 2 {print $4}')"
+  if [[ ! -f "${datacenter_model_dir}/config.json" ]] \
+    && { [[ ! "$available_mb" =~ ^[0-9]+$ ]] || (( available_mb < 60000 )); }; then
+    echo "TranslateGemma 27B BF16 ağırlıkları için yaklaşık 55 GB; en az 60 GB boş alan gerekli (şu an ${available_mb:-?} MB)." >&2
+    return 1
+  fi
+  if [[ -f "${datacenter_model_dir}/config.json" ]]; then
+    echo "TranslateGemma 27B model dosyaları zaten kurulu."
+    return
+  fi
+  echo "TranslateGemma 27B modeli Hugging Face'ten indiriliyor (yaklaşık 55 GB)…"
+  python3 - "$datacenter_hf_model" "$datacenter_model_dir" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+
+try:
+    snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2])
+except Exception as exc:
+    print("Model erişimi için Hugging Face'te Gemma kullanım koşullarını kabul edin ve 'hf auth login' ile giriş yapın.", file=sys.stderr)
+    print(f"İndirme başarısız oldu: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
 select_whisper_gpu_backend() {
   local requested="${TR_SUBTITLE_GPU_BACKEND:-auto}"
   case "$requested" in
@@ -293,32 +334,38 @@ PY
 
 remove_profile() {
   local selected profile model
-  read -r -p "Kaldırılacak profil(ler) [low/mid/high]: " selected
+  read -r -p "Kaldırılacak profil(ler) [low/mid/high/datacenter]: " selected
   selected="${selected//,/ }"
   for profile in $selected; do
     case "$profile" in
-      low|mid|high)
-        echo "$profile profili kullanılıyor: Whisper $(case "$profile" in low) echo base;; mid) echo medium;; high) echo large-v3;; esac), çeviri OPUS-MT."
+      low|mid|high|datacenter)
+        echo "$profile profili kullanılıyor: Whisper $(case "$profile" in low) echo base;; mid) echo medium;; high|datacenter) echo large-v3;; esac), çeviri $(case "$profile" in low|mid) echo OPUS-MT;; high) echo TranslateGemma-12B-Ollama;; datacenter) echo TranslateGemma-27B-Hugging-Face;; esac)."
         ;;
       *) echo "Bilinmeyen profil: $profile" >&2; return 1 ;;
     esac
   done
-  read -r -p "Paylaşılan OPUS modelini kaldır? [e/H] " answer
-  if [[ "$answer" =~ ^[Ee]$ ]]; then rm -f "$model_file"; fi
+  if [[ " $selected " == *" low "* || " $selected " == *" mid "* ]]; then
+    read -r -p "Paylaşılan OPUS modelini kaldır? [e/H] " answer
+    if [[ "$answer" =~ ^[Ee]$ ]]; then rm -f "$model_file"; fi
+  fi
   read -r -p "Seçili profillerin Whisper önbelleğini de kaldır? [e/H] " answer
   if [[ "$answer" =~ ^[Ee]$ ]]; then
     for profile in $selected; do
-      case "$profile" in low) model=base;; mid) model=medium;; high) model=large-v3;; esac
-      rm -rf "${HOME}/.cache/huggingface/hub/models--Systran--faster-whisper-${model}"
+      case "$profile" in low) model=base;; mid) model=medium;; high) model=large-v3;; datacenter) model="";; esac
+      [[ -z "$model" ]] || rm -rf "${HOME}/.cache/huggingface/hub/models--Systran--faster-whisper-${model}"
     done
   fi
-  if [[ " $selected " == *" high "* ]]; then
+  if [[ " $selected " == *" high "* || " $selected " == *" datacenter "* ]]; then
     read -r -p "Whisper GPU large-v3 Q5_0 modelini ve derlemesini de kaldır? [e/H] " answer
     if [[ "$answer" =~ ^[Ee]$ ]]; then rm -rf "$whisper_cpp_source" "$whisper_cpp_model"; fi
   fi
   if [[ " $selected " == *" high "* ]] && command -v ollama >/dev/null 2>&1; then
     read -r -p "TranslateGemma Ollama modelini de kaldır? [e/H] " answer
     if [[ "$answer" =~ ^[Ee]$ ]]; then ollama rm "$high_ollama_model"; fi
+  fi
+  if [[ " $selected " == *" datacenter "* ]]; then
+    read -r -p "TranslateGemma 27B model klasörünü de kaldır? [e/H] " answer
+    if [[ "$answer" =~ ^[Ee]$ ]]; then rm -rf "$datacenter_model_dir"; fi
   fi
 }
 
@@ -343,7 +390,7 @@ interactive_menu() {
         while IFS= read -r profile; do
           [[ -n "$profile" ]] && install_profile_model "$profile"
         done <<< "$selected_profiles"
-        install_opus
+        if grep -Eq '^(low|mid)$' <<< "$selected_profiles"; then install_opus; fi
         ;;
       2) configure_defaults ;;
       3) remove_profile ;;
@@ -355,10 +402,14 @@ interactive_menu() {
 
 install_profile_model() {
   local profile="$1" whisper_model
-  case "$profile" in low) whisper_model=base;; mid) whisper_model=medium;; high) whisper_model=large-v3;; esac
+  case "$profile" in low) whisper_model=base;; mid) whisper_model=medium;; high|datacenter) whisper_model=large-v3;; esac
   echo "Profil $profile için Whisper $whisper_model hazırlanıyor…"
   if [[ "$profile" == "high" ]]; then
     install_high_translator
+    install_high_whisper_gpu
+    return
+  elif [[ "$profile" == "datacenter" ]]; then
+    install_datacenter_translator
     install_high_whisper_gpu
     return
   fi
@@ -391,12 +442,14 @@ fi
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<EOF
-Kullanım: $0 [--menu | --install-profile low|mid|high | --remove]
+Kullanım: $0 [--menu | --install-profile low|mid|high|datacenter | --remove]
 
 Parametresiz çalıştırma veya --menu etkileşimli menüyü açar.
 Menüden profilleri kurabilir, varsayılan profil/FFmpeg ayarlarını değiştirebilir,
-önbellekleri kaldırabilirsiniz. high profili Ollama TranslateGemma Q4_K_M ile
-CUDA, ROCm/HIP veya Vulkan destekli whisper.cpp large-v3 Q5_0 kurar.
+önbellekleri kaldırabilirsiniz. high profili Ollama TranslateGemma 12B Q4_K_M,
+datacenter profili Hugging Face TranslateGemma 27B BF16 ile whisper.cpp
+large-v3 Q5_0 kurar. Datacenter için CUDA/ROCm uyumlu PyTorch gerekir.
+Her iki profil de Whisper GPU backend'ini CUDA, ROCm/HIP veya Vulkan seçer.
 Backend otomatik seçilir (CUDA > ROCm > Vulkan); TR_SUBTITLE_GPU_BACKEND ile
 cuda, rocm ya da vulkan seçimini zorlayabilirsiniz.
 EOF
@@ -410,8 +463,8 @@ fi
 
 if [[ "${1:-}" == "--install-profile" ]]; then
   profile="${2:-}"
-  case "$profile" in low|mid|high) ;; *) echo "Kullanım: $0 --install-profile low|mid|high" >&2; exit 2 ;; esac
-  if [[ "$profile" != "high" && ! -s "$model_file" ]]; then
+  case "$profile" in low|mid|high|datacenter) ;; *) echo "Kullanım: $0 --install-profile low|mid|high|datacenter" >&2; exit 2 ;; esac
+  if [[ "$profile" == "low" || "$profile" == "mid" ]] && [[ ! -s "$model_file" ]]; then
     echo "OPUS modeli gerekli ama bulunamadı; interaktif kurulumu çalıştırın." >&2
     exit 1
   fi
